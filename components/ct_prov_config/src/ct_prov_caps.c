@@ -11,6 +11,9 @@
 #include "ct_prov_envelope.h"
 #include "ct_prov_json.h"
 
+/* Always emit "<request_op>.result" (including ".get.result") to match the
+ * protocol rule and maintain wire compatibility with released NeoLinker
+ * <= v0.4.2 clients. */
 #define CT_PROV_CAPS_RESULT_OP "communication.capabilities.get.result"
 #define CT_PROV_GET_RESULT_OP "config.get.result"
 

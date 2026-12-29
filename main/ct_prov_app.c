@@ -380,6 +380,9 @@ static size_t dispatch_request_scratch(const ct_prov_envelope_t *req, char *resp
         char data[640];
         const size_t n = device_info_data(data, sizeof(data));
         if (n > 0) {
+            /* Always emit "<request_op>.result" ("device.info.get.result"):
+             * matches the protocol rule and is required for wire compatibility
+             * with released NeoLinker <= v0.4.2 clients. */
             return ct_prov_envelope_encode_response(
                 req->id, "device.info.get.result", true, data, NULL, NULL,
                 resp, cap);

@@ -77,9 +77,9 @@ sequenceDiagram
     C->>S: Read META
     C->>S: Subscribe D2C Indication
     C->>S: device.info.get
-    S-->>C: device.info.result
+    S-->>C: device.info.get.result
     C->>S: communication.capabilities.get
-    S-->>C: communication.capabilities.result
+    S-->>C: communication.capabilities.get.result
 
     opt 目标网络节支持扫描
         C->>S: communication.scan
@@ -352,7 +352,7 @@ JSON 使用 UTF-8，顶层必须为 object，禁止 BOM。字段名区分大小�
 ```json
 {
   "id": 12,
-  "op": "communication.capabilities.result",
+  "op": "communication.capabilities.get.result",
   "ok": true,
   "data": {}
 }
@@ -363,7 +363,7 @@ JSON 使用 UTF-8，顶层必须为 object，禁止 BOM。字段名区分大小�
 ```json
 {
   "id": 12,
-  "op": "communication.capabilities.result",
+  "op": "communication.capabilities.get.result",
   "ok": false,
   "error": {
     "code": "UNSUPPORTED_OPERATION",
@@ -372,7 +372,7 @@ JSON 使用 UTF-8，顶层必须为 object，禁止 BOM。字段名区分大小�
 }
 ```
 
-`message` 只用于显示和诊断，业务逻辑必须使用稳定的 `code`。失败响应的 `op` 为对应请求操作的 `.result` 形式。
+`message` 只用于显示和诊断，业务逻辑必须使用稳定的 `code`。成功与失败响应的 `op` 均统一遵循 `<request_op>.result` 通则（如 `device.info.get.result`、`communication.capabilities.get.result`）。固件在线上必须发送完整的 `<request_op>.result` 形式以兼容已公开发布的 `NeoLinker <= v0.4.2` 客户端；新版客户端可同时兼容早期文档中的简写形式（`device.info.result` / `communication.capabilities.result`）。
 
 ### 6.4 异步事件
 
@@ -405,7 +405,7 @@ JSON 使用 UTF-8，顶层必须为 object，禁止 BOM。字段名区分大小�
 ```json
 {
   "id": 1,
-  "op": "device.info.result",
+  "op": "device.info.get.result",
   "ok": true,
   "data": {
     "device_name": "NE101-A1B2C3",
@@ -426,6 +426,7 @@ JSON 使用 UTF-8，顶层必须为 object，禁止 BOM。字段名区分大小�
 - `model` 是设备型号的权威值；Client 可以在扫描阶段从 `model_code` 取得型号提示，但连接后必须以本字段为准。
 - `serial_number` 用于当前连接内确认设备身份。CT-Prov 不要求 Client 在连接结束后保存它。
 - `power` 的已知值为 `battery`、`external`、`poe`。PoE 只描述供电能力。
+- 响应 `op` 必须在线上发送 `device.info.get.result`（遵循 `<request_op>.result` 通则并保持与已发布 `NeoLinker <= v0.4.2` 的线级兼容；新版客户端同时兼容早期文档简写 `device.info.result`）。
 
 ## 8. 配置能力
 
@@ -436,7 +437,7 @@ JSON 使用 UTF-8，顶层必须为 object，禁止 BOM。字段名区分大小�
 ```json
 {
   "id": 2,
-  "op": "communication.capabilities.result",
+  "op": "communication.capabilities.get.result",
   "ok": true,
   "data": {
     "sections": [
@@ -502,6 +503,7 @@ JSON 使用 UTF-8，顶层必须为 object，禁止 BOM。字段名区分大小�
 - 未识别的 `name` 必须隐藏或显示为不可配置，不能按其他节猜测。
 - `current.network` 为当前活动网络节名；从未配置过时为 `null`。该字段仅用于展示，不作为写入 `service` 节的前置校验。
 - 服务节（`mqtt`、`webhook`）可在任何时刻写入；实际生效依赖某个网络节联网成功，协议不做该依赖的校验或反馈。
+- 响应 `op` 必须在线上发送 `communication.capabilities.get.result`（遵循 `<request_op>.result` 通则并保持与已发布 `NeoLinker <= v0.4.2` 的线级兼容；新版客户端同时兼容早期文档简写 `communication.capabilities.result`）。
 
 ## 9. 网络扫描
 

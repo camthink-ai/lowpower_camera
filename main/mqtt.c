@@ -421,6 +421,13 @@ static int mqtttest_tcp_probe(mdMqtt_t *m)
         return ESP_FAIL;
     }
 
+    if (m->mqtt.tlsEnable) {
+        close(s);
+        printf("mqtttest: TCP REACHABLE %s:%lu (DNS + TCP OK; TLS enabled, skipping plaintext MQTT CONNECT to protect credentials; run 'mqtttest full' in snapshot/schedule mode for TLS/auth check)\n",
+               m->mqtt.host, (unsigned long) m->mqtt.port);
+        return ESP_OK;
+    }
+
     /* handshake phase: blocking socket, 5s receive timeout */
     fcntl(s, F_SETFL, 0);
     tv.tv_sec = 5;
@@ -500,9 +507,6 @@ static int mqtttest_tcp_probe(mdMqtt_t *m)
     if (ack[3] == 0) {
         printf("mqtttest: CONNECTED to %s:%lu (broker accepted)\n",
                m->mqtt.host, (unsigned long) m->mqtt.port);
-        if (m->mqtt.tlsEnable) {
-            printf("mqtttest: note: TLS enabled in config, plaintext probe proved reachability only\n");
-        }
         return ESP_OK;
     }
     printf("mqtttest: broker REFUSED, CONNACK code %u"
