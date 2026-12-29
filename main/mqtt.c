@@ -376,7 +376,7 @@ static void mqtttest_event_handler(void *args, esp_event_base_t base, int32_t id
 /* Hand-built MQTT v3.1.1 CONNECT on a raw socket; reports the CONNACK verdict. */
 static int mqtttest_tcp_probe(mdMqtt_t *m)
 {
-    static const char cid[] = "ne101-mqtttest";
+    const char *cid = (m->mqtt.clientId[0] != '\0') ? m->mqtt.clientId : "ne101-mqtttest";
 
     struct hostent *he = gethostbyname(m->mqtt.host);
     if (he == NULL || he->h_addr_list[0] == NULL) {
@@ -456,7 +456,7 @@ static int mqtttest_tcp_probe(mdMqtt_t *m)
         rem_enc[rem_enc_len++] = enc;
     } while (x > 0 && rem_enc_len < sizeof(rem_enc));
 
-    uint8_t pkt[384];
+    uint8_t pkt[512];
     if (x > 0 || 1 + rem_enc_len + rem_len > sizeof(pkt)) {
         printf("mqtttest: CONNECT packet too large (%zu bytes)\n",
                1 + rem_enc_len + rem_len);

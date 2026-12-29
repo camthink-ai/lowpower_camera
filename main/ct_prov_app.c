@@ -27,6 +27,7 @@
 #include "ct_prov_config.h"
 #include "ct_prov_envelope.h"
 #include "net_module.h"
+#include "wifi.h"
 #if CONFIG_CT_NET_HALOW
 #include "morse.h"
 #endif
@@ -243,12 +244,9 @@ static int scan_cache_refresh(void)
         ESP_LOGE(TAG, "scan raw buffer OOM");
         return -1;
     }
-    if (esp_wifi_scan_start(&cfg, true) != ESP_OK) {
-        ESP_LOGW(TAG, "wifi scan failed on the radio");
-        return -1;
-    }
     uint16_t n = SCAN_CACHE_MAX;
-    if (esp_wifi_scan_get_ap_records(&n, s_scan_raw) != ESP_OK) {
+    if (wifi_scan_blocking(&cfg, s_scan_raw, &n) != ESP_OK) {
+        ESP_LOGW(TAG, "wifi scan failed on the radio");
         return -1;
     }
 
