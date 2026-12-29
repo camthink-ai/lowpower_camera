@@ -813,6 +813,14 @@ esp_err_t onboarding_handle_config(const char *data, size_t len, bool *mqtt_chan
     cJSON *j_push = json_item_any(root, "push_mode", NULL);
     if (j_push != NULL && json_read_u8(j_push, &push_mode)) {
         push_mode = clamp_u8(push_mode, 0, 1);
+        if (push_mode == 0) {
+            uint8_t mqtt_enable = 1;
+            cfg_get_u8(KEY_MQTT_ENABLE, &mqtt_enable, 1);
+            if (mqtt_enable == 0) {
+                cfg_set_u8(KEY_MQTT_ENABLE, 1);
+                push_mode_changed = true;
+            }
+        }
         if (push_mode != old_push_mode) {
             cfg_set_u8(KEY_PUSH_MODE, push_mode);
             push_mode_changed = true;

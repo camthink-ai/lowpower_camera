@@ -8,17 +8,17 @@ extern "C" {
 #endif
 
 /**
- * @brief Start the CT-Prov/1 BLE provisioning server (config mode)
+ * @brief Start the CT-Prov/1 provisioning dispatcher (config mode)
  *
- * Derives the BLE identity (model code, MAC suffix, device name) from
- * factory config and serves device.info.get over the doc 4 GATT service.
- * Returns an error when the factory info does not map onto the doc 4.2
- * identity rules, so the caller can keep its other config surfaces.
+ * Derives the device identity (model code, MAC suffix, device name) from
+ * factory config, enables the softAP HTTP transport (POST /api/v1/ctprov),
+ * and starts the doc 4 BLE GATT server when CONFIG_CT_PROV_BLE is enabled.
+ * BLE startup failure is logged without disabling the HTTP dispatcher.
  */
 esp_err_t ct_prov_app_start(void);
 
 /**
- * @brief Stop the CT-Prov/1 BLE provisioning server
+ * @brief Stop the CT-Prov/1 provisioning dispatcher and BLE server
  */
 void ct_prov_app_stop(void);
 

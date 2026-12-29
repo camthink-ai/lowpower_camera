@@ -43,6 +43,13 @@ static uint8_t get_push_mode(void)
     return mode;
 }
 
+static bool is_mqtt_enabled(void)
+{
+    uint8_t enable = 1;
+    cfg_get_u8(KEY_MQTT_ENABLE, &enable, 1);
+    return enable != 0;
+}
+
 static void push_task(void *arg)
 {
     xEventGroupWaitBits(g_eventGroup, PUSH_READY_BIT | PUSH_EXIT_BIT, true, false, PUSH_READY_TIMEOUT_MS);
@@ -71,9 +78,11 @@ static void push_task(void *arg)
                         res = (webhook_publish(json_str) == 0) ? ESP_OK : ESP_FAIL;
                         cJSON_free(json_str);
                     }
-                } else {
+                } else if (is_mqtt_enabled()) {
                     // MQTT mode
                     res = mqtt_publish_node(node);
+                } else {
+                    ESP_LOGI(TAG, "MQTT disabled (mqtt:enable=0); skipping publish");
                 }
 
                 if (res != ESP_OK) {
@@ -135,9 +144,13 @@ void push_start(void)
         ESP_LOGI(TAG, "starting in Webhook mode");
         webhook_start();
         push_ready();
-    } else {
+    } else if (is_mqtt_enabled()) {
         ESP_LOGI(TAG, "starting in MQTT mode");
         mqtt_start();
+    } else {
+        ESP_LOGI(TAG, "MQTT disabled (mqtt:enable=0); skipping MQTT start");
+        mqtt_stop();
+        push_exit();
     }
 }
 
@@ -150,8 +163,10 @@ void push_stop(void)
         webhook_stop();
     } else {
         ESP_LOGI(TAG, "stopping MQTT mode");
-        mqtt_stop();
     }
+    /* Always stop any running MQTT client in case push:mode or mqtt:enable
+     * changed before push_restart(). */
+    mqtt_stop();
     push_exit();
 }
 

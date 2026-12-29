@@ -217,13 +217,24 @@ size_t ct_prov_config_get_response(int64_t id, const ct_prov_reader_t *reader,
         }
         section_first = false;
         ct_emit_str(&e, "\"mqtt\":{");
-        emit_member_bool(&e, &first, "enable",
-                         reader->read_u8(reader->ctx, "mqtt:enable", &u8v) &&
-                             u8v != 0);
-        emit_member_str(&e, &first, "host", val);
-        if (reader->read_u32(reader->ctx, "mqtt:port", &u32v)) {
-            emit_member_u32(&e, &first, "port", u32v);
+        /* Runtime MQTT enable state: push:mode==1 routes traffic to Webhook
+         * instead of MQTT; when push:mode==0 (or unset), an absent mqtt:enable
+         * key defaults to true to match legacy NVS and cfg_get_mqtt_attr(). */
+        uint8_t push_mode = 0;
+        const bool webhook_active =
+            reader->read_u8(reader->ctx, "push:mode", &push_mode) &&
+            push_mode != 0;
+        bool mqtt_enabled = !webhook_active;
+        if (mqtt_enabled &&
+            reader->read_u8(reader->ctx, "mqtt:enable", &u8v)) {
+            mqtt_enabled = (u8v != 0);
         }
+        emit_member_bool(&e, &first, "enable", mqtt_enabled);
+        emit_member_str(&e, &first, "host", val);
+        emit_member_u32(&e, &first, "port",
+                        reader->read_u32(reader->ctx, "mqtt:port", &u32v)
+                            ? u32v
+                            : 1883);
         reader->read_str(reader->ctx, "mqtt:clientId", val, sizeof(val));
         if (val[0] != '\0') {
             emit_member_str(&e, &first, "client_id", val);

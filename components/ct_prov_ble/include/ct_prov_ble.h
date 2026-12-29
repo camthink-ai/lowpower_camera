@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "sdkconfig.h"
 #include "esp_err.h"
 #include "ct_prov_envelope.h"
 
@@ -34,6 +35,7 @@ typedef size_t (*ct_prov_ble_request_cb_t)(void *arg,
                                            const ct_prov_envelope_t *req,
                                            char *resp_json, size_t cap);
 
+#if CONFIG_CT_PROV_BLE
 /*
  * Bring up the stack, register the GATT service and start advertising.
  * Fails if the identity violates the doc 4.2 name/model rules, so callers
@@ -59,5 +61,31 @@ esp_err_t ct_prov_ble_set_flags(uint8_t flags);
  * the client disconnects, the caller's idle count restarts from zero.
  */
 bool ct_prov_ble_client_connected(void);
+#else
+static inline esp_err_t ct_prov_ble_start(const ct_prov_ble_identity_t *identity,
+                                          ct_prov_ble_request_cb_t cb,
+                                          void *cb_arg)
+{
+    (void)identity;
+    (void)cb;
+    (void)cb_arg;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+static inline void ct_prov_ble_stop(void)
+{
+}
+
+static inline esp_err_t ct_prov_ble_set_flags(uint8_t flags)
+{
+    (void)flags;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+static inline bool ct_prov_ble_client_connected(void)
+{
+    return false;
+}
+#endif
 
 #endif /* CT_PROV_BLE_H */

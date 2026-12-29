@@ -79,10 +79,9 @@ static const ct_prov_store_t s_store = {
     .ctx = NULL, .write_str = store_str, .write_u8 = store_u8,
     .write_u32 = store_u32};
 
-/* Reads fall back to the schema defaults: every u8 key defaults to 0 and
- * the only u32 key is mqtt:port (CT_CONFIG_SCHEMA.md 10.1). A section is
- * only emitted when its identity string is non-empty, so defaulted numerics
- * never surface for an unconfigured section. */
+/* Numeric readers return false when a key is absent in NVS so config.get
+ * can distinguish an explicitly stored 0 (e.g. mqtt:enable=0) from an
+ * untouched legacy NVS namespace. */
 static void read_str(void *ctx, const char *key, char *out, size_t cap)
 {
     (void)ctx;
@@ -92,15 +91,13 @@ static void read_str(void *ctx, const char *key, char *out, size_t cap)
 static bool read_u8(void *ctx, const char *key, uint8_t *out)
 {
     (void)ctx;
-    cfg_get_u8(key, out, 0);
-    return true;
+    return cfg_try_get_u8(key, out) == ESP_OK;
 }
 
 static bool read_u32(void *ctx, const char *key, uint32_t *out)
 {
     (void)ctx;
-    cfg_get_u32(key, out, 1883);
-    return true;
+    return cfg_try_get_u32(key, out) == ESP_OK;
 }
 
 static const ct_prov_reader_t s_reader = {
@@ -372,6 +369,7 @@ static size_t dispatch_request(const ct_prov_envelope_t *req, char *resp,
     return n;
 }
 
+#if CONFIG_CT_PROV_BLE
 /*
  * BLE request callback (doc 13): dispatch under the shared lock because
  * the softAP HTTP binding runs the same handlers on the httpd worker.
@@ -389,6 +387,7 @@ static size_t on_request(void *arg, const ct_prov_envelope_t *req, char *resp,
     xSemaphoreGive(s_dispatch_mux);
     return n;
 }
+#endif
 
 size_t ct_prov_app_handle_http(const char *body, size_t len, char *resp,
                                size_t cap)
@@ -399,10 +398,14 @@ size_t ct_prov_app_handle_http(const char *body, size_t len, char *resp,
 
     ct_prov_envelope_t env;
     ct_prov_envelope_error_t err;
-    if (ct_prov_envelope_decode((const uint8_t *)body, len, &env, &err) !=
-            0 ||
-        env.kind != CT_PROV_ENV_REQUEST) {
+    if (ct_prov_envelope_decode((const uint8_t *)body, len, &env, &err) != 0) {
         /* No request id to echo: refuse with the envelope-level shape. */
+        return error_response(0, "protocol.error", "INVALID_MESSAGE",
+                              "body is not a CT-Prov request envelope", resp,
+                              cap);
+    }
+    if (env.kind != CT_PROV_ENV_REQUEST) {
+        ct_prov_envelope_free(&env);
         return error_response(0, "protocol.error", "INVALID_MESSAGE",
                               "body is not a CT-Prov request envelope", resp,
                               cap);
@@ -489,19 +492,39 @@ esp_err_t ct_prov_app_start(void)
     s_identity = identity;
     if (s_dispatch_mux == NULL) {
         s_dispatch_mux = xSemaphoreCreateMutex();
+        if (s_dispatch_mux == NULL) {
+            ESP_LOGE(TAG, "failed to create dispatch mutex");
+            return ESP_ERR_NO_MEM;
+        }
     }
+    s_active = true;
+
+#if CONFIG_CT_PROV_BLE
     const esp_err_t rc = ct_prov_ble_start(&s_identity, on_request, NULL);
-    s_active = rc == ESP_OK;
-    return rc;
+    if (rc != ESP_OK) {
+        ESP_LOGE(TAG,
+                 "CT-Prov BLE start failed: %s; HTTP transport remains active",
+                 esp_err_to_name(rc));
+    }
+#endif
+    return ESP_OK;
 }
 
 void ct_prov_app_stop(void)
 {
     s_active = false;
+#if CONFIG_CT_PROV_BLE
     ct_prov_ble_stop();
+#endif
+    if (s_dispatch_mux != NULL) {
+        xSemaphoreTake(s_dispatch_mux, portMAX_DELAY);
+    }
     free(s_scan_cache);
     s_scan_cache = NULL;
     free(s_scan_raw);
     s_scan_raw = NULL;
     s_scan_count = 0;
+    if (s_dispatch_mux != NULL) {
+        xSemaphoreGive(s_dispatch_mux);
+    }
 }

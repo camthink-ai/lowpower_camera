@@ -182,6 +182,8 @@ static void test_set_mqtt_full(void)
     ok_data(root, "set-mqtt");
     CHECK(w_calls("mqtt:enable") == 1 && strcmp(w_val("mqtt:enable"), "1") == 0,
           "set-mqtt", "enable stored as u8 1");
+    CHECK(w_calls("push:mode") == 1 && strcmp(w_val("push:mode"), "0") == 0,
+          "set-mqtt", "enabling mqtt selects push:mode=0");
     CHECK(w_val("mqtt:host") != NULL && strcmp(w_val("mqtt:host"),
                                                "h.example.com") == 0,
           "set-mqtt", "host written");
@@ -362,10 +364,47 @@ static void test_set_storage_failed(void)
     }
 }
 
+static void test_set_mqtt_disable_and_webhook_coord(void)
+{
+    /* Disabling MQTT writes mqtt:enable=0 without disturbing push:mode. */
+    cJSON *root = do_set(
+        "{\"mqtt\":{\"enable\":false,\"host\":\"h.example.com\",\"port\":1883}}",
+        28);
+    CHECK(root != NULL, "set-mqtt-off", "parse");
+    if (root != NULL) {
+        ok_data(root, "set-mqtt-off");
+        CHECK(w_calls("mqtt:enable") == 1 &&
+                  strcmp(w_val("mqtt:enable"), "0") == 0,
+              "set-mqtt-off", "mqtt:enable written as 0");
+        CHECK(w_calls("push:mode") == 0, "set-mqtt-off",
+              "push:mode untouched when disabling mqtt");
+        cJSON_Delete(root);
+    }
+
+    /* Submitting mqtt.enable=true alongside webhook.enable=true keeps
+     * push:mode=1 (Webhook wins on NE101 single-sink dispatcher). */
+    root = do_set(
+        "{\"mqtt\":{\"enable\":true,\"host\":\"h.example.com\",\"port\":1883},"
+        "\"webhook\":{\"enable\":true,\"url\":\"https://a.io/h\"}}",
+        29);
+    CHECK(root != NULL, "set-both-on", "parse");
+    if (root != NULL) {
+        ok_data(root, "set-both-on");
+        CHECK(w_val("mqtt:enable") != NULL &&
+                  strcmp(w_val("mqtt:enable"), "1") == 0,
+              "set-both-on", "mqtt:enable stored");
+        CHECK(w_val("push:mode") != NULL &&
+                  strcmp(w_val("push:mode"), "1") == 0,
+              "set-both-on", "webhook push:mode=1 preserved");
+        cJSON_Delete(root);
+    }
+}
+
 int main(void)
 {
     test_set_wifi_minimal();
     test_set_mqtt_full();
+    test_set_mqtt_disable_and_webhook_coord();
     test_set_cellular_enum_and_defaults();
     test_set_multi_section_order();
     test_set_empty_object();

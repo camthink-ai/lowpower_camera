@@ -91,7 +91,7 @@ static unsigned s_mtu = CT_PROV_DEFAULT_MTU;
 
 /* Reception. The assembler is touched from the NimBLE host task and from
  * the watchdog timer, so partial-state access takes a critical section.
- * The four session buffers (~16K total) are heap-allocated on CONNECT and
+ * The three session buffers (~12K total) are heap-allocated on CONNECT and
  * freed on DISCONNECT/stop, so duty cycles that never provision keep the
  * memory available to the RTOS heap. */
 static ct_prov_assembler_t *s_asm;
@@ -100,13 +100,21 @@ static int64_t s_partial_since_us;
 static uint8_t s_rx_frame[CT_PROV_FRAGMENT_HEADER_SIZE + CT_PROV_TX_PAYLOAD_MAX];
 static uint8_t *s_tx_buf;
 static char *s_resp_buf;
-static uint8_t *s_pend_buf;
 
 /* Transmission: one logical packet, sliced on demand, one indication in
- * flight at a time. Clients may pipeline requests (doc 5 allows several
- * in flight), so a second response can be ready before the previous
- * packet drained its final indication confirmation; it waits one deep
- * here instead of being dropped. */
+ * flight at a time. Doc 13 permits up to 4 in-flight requests: 1 response
+ * actively transmitting in s_tx_buf plus up to 3 queued in this FIFO ring.
+ * Queued payloads are malloc'd to exact size and freed as soon as they
+ * move into s_tx_buf (or on disconnect/abort/stop). */
+#define CT_PROV_PEND_QUEUE_CAP 3
+
+typedef struct {
+    uint8_t *buf;
+    size_t len;
+    ct_prov_packet_kind_t kind;
+    bool close_after_tx;
+} tx_pend_slot_t;
+
 static size_t s_tx_len;
 static size_t s_tx_off;
 static ct_prov_packet_kind_t s_tx_kind;
@@ -116,11 +124,9 @@ static bool s_tx_active;
 static bool s_close_after_tx;
 static uint32_t s_evt_seq; /* protocol.error event seq (doc 6.4) */
 
-
-/* One-deep response queue, drained when the active packet completes. */
-static size_t s_pend_len;
-static ct_prov_packet_kind_t s_pend_kind;
-static bool s_pending;
+static tx_pend_slot_t s_pend_q[CT_PROV_PEND_QUEUE_CAP];
+static uint8_t s_pend_head;
+static uint8_t s_pend_count;
 
 static esp_timer_handle_t s_watchdog;
 
@@ -143,10 +149,28 @@ static unsigned tx_effective_mtu(void)
            CT_PROV_FRAGMENT_HEADER_SIZE;
 }
 
+static void pend_queue_clear(void)
+{
+    for (size_t i = 0; i < CT_PROV_PEND_QUEUE_CAP; i++) {
+        free(s_pend_q[i].buf);
+        s_pend_q[i].buf = NULL;
+        s_pend_q[i].len = 0;
+        s_pend_q[i].close_after_tx = false;
+    }
+    s_pend_head = 0;
+    s_pend_count = 0;
+}
+
+static bool tx_capacity_available(void)
+{
+    return !s_tx_active || s_pend_count < CT_PROV_PEND_QUEUE_CAP;
+}
+
 static void tx_abort(const char *why)
 {
     s_tx_active = false;
     s_close_after_tx = false;
+    pend_queue_clear();
     ESP_LOGW(TAG, "D2C packet dropped: %s", why);
 }
 
@@ -186,40 +210,62 @@ static void tx_send_next(void)
  * time and advanced on each indication confirmation, so the mbuf pool only
  * ever holds a single frame of this service.
  */
-static void start_tx(const char *json, size_t len, ct_prov_packet_kind_t kind)
+static void start_tx(const char *json, size_t len, ct_prov_packet_kind_t kind,
+                     bool close_after_tx)
 {
     if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE || !s_d2c_indicate) {
         tx_abort("no connection or D2C subscription");
-        if (s_close_after_tx) {
+        if (close_after_tx && s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
             /* session.close response undeliverable: end the session anyway
              * (doc 11 allows client-side disconnect as an equivalent). */
-            s_close_after_tx = false;
             ble_gap_terminate(s_conn_handle, CT_PROV_HCI_REMOTE_USER_TERM);
         }
         return;
     }
     if (s_tx_active) {
-        /* Pipelined request: park this response behind the draining one.
-         * Never tx_abort() here - that would clear the active packet's
-         * state and kill it mid-flight. A third arrival while one is
-         * already parked is a client beyond one-deep pipelining; the
-         * earliest response keeps its place. */
-        if (s_pending || len > CT_PROV_MAX_LOGICAL_PACKET) {
+        /* Pipelined request: park this response behind the draining one
+         * (doc 13 permits up to 4 in flight: 1 active + 3 queued). Never
+         * tx_abort() here - that would kill the active packet mid-flight. */
+        if (s_pend_count >= CT_PROV_PEND_QUEUE_CAP || len == 0 ||
+            len > CT_PROV_MAX_LOGICAL_PACKET) {
             ESP_LOGE(TAG,
                      "D2C packet dropped: pending queue full (%zu bytes)",
                      len);
             return;
         }
-        memcpy(s_pend_buf, json, len);
-        s_pend_len = len;
-        s_pend_kind = kind;
-        s_pending = true;
-        ESP_LOGI(TAG, "D2C packet queued behind in-flight packet (%zu bytes)",
-                 len);
+        uint8_t *copy = malloc(len);
+        if (copy == NULL) {
+            ESP_LOGE(TAG, "D2C packet dropped: queue OOM (%zu bytes)", len);
+            if (close_after_tx) {
+                /* Still disconnect once queued packets finish draining. */
+                if (s_pend_count > 0) {
+                    const uint8_t last =
+                        (uint8_t)((s_pend_head + s_pend_count - 1) %
+                                  CT_PROV_PEND_QUEUE_CAP);
+                    s_pend_q[last].close_after_tx = true;
+                } else {
+                    s_close_after_tx = true;
+                }
+            }
+            return;
+        }
+        memcpy(copy, json, len);
+        const uint8_t tail =
+            (uint8_t)((s_pend_head + s_pend_count) % CT_PROV_PEND_QUEUE_CAP);
+        s_pend_q[tail].buf = copy;
+        s_pend_q[tail].len = len;
+        s_pend_q[tail].kind = kind;
+        s_pend_q[tail].close_after_tx = close_after_tx;
+        s_pend_count++;
+        ESP_LOGI(TAG, "D2C packet queued (%u/%u pending, %zu bytes)",
+                 (unsigned)s_pend_count, CT_PROV_PEND_QUEUE_CAP, len);
         return;
     }
     if (ct_prov_slice_frame_count(len, tx_effective_mtu()) == 0) {
         tx_abort("packet not slicable at current MTU");
+        if (close_after_tx) {
+            ble_gap_terminate(s_conn_handle, CT_PROV_HCI_REMOTE_USER_TERM);
+        }
         return;
     }
 
@@ -228,6 +274,7 @@ static void start_tx(const char *json, size_t len, ct_prov_packet_kind_t kind)
     s_tx_off = 0;
     s_tx_kind = kind;
     s_tx_msg_id = ct_prov_next_message_id(&s_tx_seq);
+    s_close_after_tx = close_after_tx;
     s_tx_active = true;
     tx_send_next();
 }
@@ -256,39 +303,50 @@ static void send_protocol_error(const char *message)
         (int64_t)s_evt_seq++, "protocol.error", data, s_resp_buf,
         CT_PROV_MAX_LOGICAL_PACKET + 1);
     if (n > 0) {
-        start_tx(s_resp_buf, n, CT_PROV_KIND_PROTOCOL_ERROR);
+        start_tx(s_resp_buf, n, CT_PROV_KIND_PROTOCOL_ERROR, false);
     }
 }
 
 /* ---- reception -------------------------------------------------------- */
 
-static void handle_envelope(const uint8_t *payload, size_t len)
+static int handle_envelope(const uint8_t *payload, size_t len)
 {
     ct_prov_envelope_t env;
     ct_prov_envelope_error_t err;
     if (ct_prov_envelope_decode(payload, len, &env, &err) != 0) {
         const char *token = ct_prov_envelope_error_name(err);
         send_protocol_error(token != NULL ? token : "malformed");
-        return;
+        return 0;
     }
     if (env.kind != CT_PROV_ENV_REQUEST) {
         /* C2D carries requests only (doc 4.1). */
         send_protocol_error("invalid_shape");
         ct_prov_envelope_free(&env);
-        return;
+        return 0;
+    }
+
+    /* Check response queue capacity before executing the request so a 5th
+     * concurrent request beyond doc 13's 4 in-flight limit never produces
+     * side effects whose response would be dropped. */
+    if (!tx_capacity_available()) {
+        ESP_LOGW(TAG,
+                 "C2D request rejected (op=%s): TX queue full (%u in flight)",
+                 env.op, (unsigned)(1 + s_pend_count));
+        ct_prov_envelope_free(&env);
+        return BLE_ATT_ERR_INSUFFICIENT_RES;
     }
 
     if (strcmp(env.op, "session.close") == 0) {
-        /* Doc 11: always succeed, then disconnect once the reply drains. */
+        /* Doc 11: always succeed, then disconnect once this reply (and any
+         * earlier queued responses) drains. */
         const size_t n = ct_prov_envelope_encode_response(
             env.id, "session.close.result", true, NULL, NULL, NULL,
             s_resp_buf, CT_PROV_MAX_LOGICAL_PACKET + 1);
         ct_prov_envelope_free(&env);
         if (n > 0) {
-            s_close_after_tx = true;
-            start_tx(s_resp_buf, n, CT_PROV_KIND_RESPONSE);
+            start_tx(s_resp_buf, n, CT_PROV_KIND_RESPONSE, true);
         }
-        return;
+        return 0;
     }
 
     size_t n = s_req_cb != NULL ? s_req_cb(s_req_cb_arg, &env, s_resp_buf,
@@ -305,10 +363,11 @@ static void handle_envelope(const uint8_t *payload, size_t len)
     }
     ct_prov_envelope_free(&env);
     if (n > 0) {
-        start_tx(s_resp_buf, n, CT_PROV_KIND_RESPONSE);
+        start_tx(s_resp_buf, n, CT_PROV_KIND_RESPONSE, false);
     } else {
         ESP_LOGE(TAG, "response encoding failed");
     }
+    return 0;
 }
 
 /* ---- GATT access ------------------------------------------------------ */
@@ -370,8 +429,7 @@ static int c2d_access(uint16_t conn_handle, uint16_t attr_handle,
 
     size_t payload_len = 0;
     const uint8_t *payload = ct_prov_assembler_payload(s_asm, &payload_len);
-    handle_envelope(payload, payload_len);
-    return 0;
+    return handle_envelope(payload, payload_len);
 }
 
 static int d2c_access(uint16_t conn_handle, uint16_t attr_handle,
@@ -466,7 +524,7 @@ static void session_buffers_free(void);
 
 static bool session_buffers_alloc(void)
 {
-    /* The four blocks are large enough to land in PSRAM-preferred malloc. */
+    /* The three blocks are large enough to land in PSRAM-preferred malloc. */
     if (s_asm == NULL) {
         s_asm = malloc(sizeof(*s_asm));
     }
@@ -476,11 +534,7 @@ static bool session_buffers_alloc(void)
     if (s_resp_buf == NULL) {
         s_resp_buf = malloc(CT_PROV_MAX_LOGICAL_PACKET + 1);
     }
-    if (s_pend_buf == NULL) {
-        s_pend_buf = malloc(CT_PROV_MAX_LOGICAL_PACKET);
-    }
-    if (s_asm == NULL || s_tx_buf == NULL || s_resp_buf == NULL ||
-        s_pend_buf == NULL) {
+    if (s_asm == NULL || s_tx_buf == NULL || s_resp_buf == NULL) {
         session_buffers_free();
         return false;
     }
@@ -502,8 +556,7 @@ static void session_reset(void)
     s_security_req_sent = false;
     s_tx_active = false;
     s_close_after_tx = false;
-    s_pending = false;
-    s_pend_len = 0;
+    pend_queue_clear();
     s_tx_len = 0;
     s_tx_off = 0;
     s_tx_seq = 0;
@@ -512,6 +565,7 @@ static void session_reset(void)
 
 static void session_buffers_free(void)
 {
+    pend_queue_clear();
     taskENTER_CRITICAL(&s_asm_mux);
     free(s_asm);
     s_asm = NULL;
@@ -520,8 +574,6 @@ static void session_buffers_free(void)
     s_tx_buf = NULL;
     free(s_resp_buf);
     s_resp_buf = NULL;
-    free(s_pend_buf);
-    s_pend_buf = NULL;
 }
 
 static int gap_event(struct ble_gap_event *event, void *arg)
@@ -621,25 +673,48 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             return 0;
         }
         if (s_tx_off >= s_tx_len) {
+            const bool close_now = s_close_after_tx;
             s_tx_active = false;
+            s_close_after_tx = false;
             ESP_LOGI(TAG, "D2C packet delivered (%zu bytes)", s_tx_len);
-            if (s_pending) {
-                /* Drained: hand the queued response the slot. The message
-                 * id is assigned here, at actual transmission time. */
-                memcpy(s_tx_buf, s_pend_buf, s_pend_len);
-                s_tx_len = s_pend_len;
+            if (close_now) {
+                pend_queue_clear();
+                ble_gap_terminate(s_conn_handle,
+                                  CT_PROV_HCI_REMOTE_USER_TERM);
+                return 0;
+            }
+            if (s_pend_count > 0) {
+                /* Drained: pop oldest queued response (FIFO) into s_tx_buf
+                 * and assign its message_id at actual transmission time. */
+                tx_pend_slot_t slot = s_pend_q[s_pend_head];
+                s_pend_q[s_pend_head].buf = NULL;
+                s_pend_q[s_pend_head].len = 0;
+                s_pend_q[s_pend_head].close_after_tx = false;
+                s_pend_head =
+                    (uint8_t)((s_pend_head + 1) % CT_PROV_PEND_QUEUE_CAP);
+                s_pend_count--;
+
+                if (ct_prov_slice_frame_count(slot.len, tx_effective_mtu()) ==
+                    0) {
+                    free(slot.buf);
+                    tx_abort("packet not slicable at current MTU");
+                    if (slot.close_after_tx &&
+                        s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+                        ble_gap_terminate(s_conn_handle,
+                                          CT_PROV_HCI_REMOTE_USER_TERM);
+                    }
+                    return 0;
+                }
+                memcpy(s_tx_buf, slot.buf, slot.len);
+                free(slot.buf);
+                s_tx_len = slot.len;
                 s_tx_off = 0;
-                s_tx_kind = s_pend_kind;
+                s_tx_kind = slot.kind;
                 s_tx_msg_id = ct_prov_next_message_id(&s_tx_seq);
-                s_pending = false;
+                s_close_after_tx = slot.close_after_tx;
                 s_tx_active = true;
                 tx_send_next();
                 return 0;
-            }
-            if (s_close_after_tx) {
-                s_close_after_tx = false;
-                ble_gap_terminate(s_conn_handle,
-                                  CT_PROV_HCI_REMOTE_USER_TERM);
             }
             return 0;
         }

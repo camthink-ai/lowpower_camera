@@ -29,6 +29,7 @@
 #include "utils.h"
 #include "pir.h"
 #include "ct_prov_app.h"
+#include "ct_prov_ble.h"
 
 #define TAG "-->HTTP"  // Logging tag for HTTP module
 
@@ -856,6 +857,10 @@ esp_err_t set_mqtt_param_handle(httpd_req_t *req)
         s2j_struct_get_basic_element(mqtt, json, string, caName);
         s2j_struct_get_basic_element(mqtt, json, string, certName);
         s2j_struct_get_basic_element(mqtt, json, string, keyName);
+        /* Web UI has no separate MQTT enable toggle: saving MQTT settings
+         * while using the Web console re-enables MQTT so a prior CT-Prov
+         * mqtt.enable=false does not silently block it. */
+        mqtt->enable = 1;
         http_send_json_response(req, RES_OK);
         cfg_set_mqtt_attr(mqtt);
         s2j_delete_struct_obj(mqtt);
@@ -1688,6 +1693,9 @@ esp_err_t set_push_mode_handle(httpd_req_t *req)
         if (mode_item && cJSON_IsNumber(mode_item)) {
             uint8_t mode = (uint8_t)mode_item->valueint;
             cfg_set_u8(KEY_PUSH_MODE, mode);
+            if (mode == 0) {
+                cfg_set_u8(KEY_MQTT_ENABLE, 1);
+            }
             http_send_json_response(req, RES_OK);
         } else {
             http_send_json_response(req, RES_FAIL);
@@ -2016,6 +2024,12 @@ static esp_err_t stream_server_start(uint16_t port)
 static void timer_cb(void *arg)
 {
     mdHttp_t *http = (mdHttp_t *)arg;
+    /* Hold the 5-minute no-operation sleep timer while a CT-Prov BLE client
+     * is connected; once it disconnects, the countdown restarts from zero. */
+    if (ct_prov_ble_client_connected()) {
+        http->webTimeoutSeconds = 0;
+        return;
+    }
     if (http->webTimeoutSeconds++ >= WEB_TIMEOUT_SECONDS) {
         ESP_LOGI(TAG, "web has nothing to do over %ds, will go to sleep", WEB_TIMEOUT_SECONDS);
         sleep_set_event_bits(SLEEP_NO_OPERATION_TIMEOUT_BIT);

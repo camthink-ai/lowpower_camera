@@ -272,11 +272,79 @@ static void test_config_get_empty_and_masked(void)
     }
 }
 
+static void test_config_get_mqtt_enable_semantics(void)
+{
+    char scratch[2048];
+    char resp[RESP_CAP];
+
+    /* Legacy NVS: mqtt:host present, mqtt:enable absent, push:mode absent ->
+     * runtime defaults MQTT to enabled, so config.get must report enable=true
+     * and default port 1883. */
+    fix_reset();
+    fix_set("mqtt:host", "legacy.broker.local");
+    ct_prov_config_get_response(12, &k_reader, scratch, sizeof(scratch), resp,
+                                sizeof(resp));
+    cJSON *root = cJSON_Parse(resp);
+    CHECK(root != NULL, "get-legacy-mqtt", "parse");
+    if (root != NULL) {
+        const cJSON *mqtt = cJSON_GetObjectItem(
+            cJSON_GetObjectItem(root, "data"), "mqtt");
+        CHECK(mqtt != NULL, "get-legacy-mqtt", "mqtt section emitted");
+        CHECK(cJSON_IsTrue(cJSON_GetObjectItem(mqtt, "enable")),
+              "get-legacy-mqtt", "legacy mqtt without mqtt:enable reads true");
+        CHECK(cJSON_GetObjectItem(mqtt, "port")->valueint == 1883,
+              "get-legacy-mqtt", "unset mqtt:port defaults to 1883");
+        cJSON_Delete(root);
+    }
+
+    /* Explicitly disabled via CT-Prov: mqtt:enable=0, push:mode=0 -> false. */
+    fix_reset();
+    fix_set("mqtt:host", "broker.local");
+    fix_set("mqtt:port", "1883");
+    fix_set("mqtt:enable", "0");
+    fix_set("push:mode", "0");
+    ct_prov_config_get_response(13, &k_reader, scratch, sizeof(scratch), resp,
+                                sizeof(resp));
+    root = cJSON_Parse(resp);
+    CHECK(root != NULL, "get-mqtt-disabled", "parse");
+    if (root != NULL) {
+        const cJSON *mqtt = cJSON_GetObjectItem(
+            cJSON_GetObjectItem(root, "data"), "mqtt");
+        CHECK(cJSON_IsFalse(cJSON_GetObjectItem(mqtt, "enable")),
+              "get-mqtt-disabled", "explicit mqtt:enable=0 reads false");
+        cJSON_Delete(root);
+    }
+
+    /* Webhook active (push:mode=1): runtime runs Webhook, not MQTT, so
+     * config.get reports webhook.enable=true and mqtt.enable=false. */
+    fix_reset();
+    fix_set("mqtt:host", "broker.local");
+    fix_set("mqtt:port", "1883");
+    fix_set("mqtt:enable", "1");
+    fix_set("whk:url", "https://hooks.example.com/cam");
+    fix_set("push:mode", "1");
+    ct_prov_config_get_response(14, &k_reader, scratch, sizeof(scratch), resp,
+                                sizeof(resp));
+    root = cJSON_Parse(resp);
+    CHECK(root != NULL, "get-webhook-active", "parse");
+    if (root != NULL) {
+        const cJSON *data = cJSON_GetObjectItem(root, "data");
+        const cJSON *mqtt = cJSON_GetObjectItem(data, "mqtt");
+        const cJSON *whk = cJSON_GetObjectItem(data, "webhook");
+        CHECK(cJSON_IsFalse(cJSON_GetObjectItem(mqtt, "enable")),
+              "get-webhook-active", "mqtt.enable false when push:mode=1");
+        CHECK(cJSON_IsTrue(cJSON_GetObjectItem(whk, "enable")),
+              "get-webhook-active", "webhook.enable true when push:mode=1");
+        cJSON_Delete(root);
+    }
+}
+
 int main(void)
 {
     test_capabilities_shape();
     test_capabilities_current_and_scannable();
     test_config_get_empty_and_masked();
+    test_config_get_mqtt_enable_semantics();
     printf("caps/get: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

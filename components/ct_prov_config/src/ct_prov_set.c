@@ -450,13 +450,28 @@ size_t ct_prov_config_set_response(int64_t id, const char *data_json,
 
     /* Pass 2: persist. A storage failure mid-way is reported as
      * STORAGE_FAILED; validation already guaranteed no partial write for
-     * malformed payloads. */
+     * malformed payloads. On NE101 push:mode is a single sink selector
+     * (0=MQTT, 1=Webhook): enabling mqtt without also enabling webhook in the
+     * same request clears push:mode back to 0 so MQTT actually takes effect
+     * even if the device was previously in Webhook mode. */
+    const cJSON *whk_sec = cJSON_GetObjectItem(root, "webhook");
+    const bool webhook_enabling =
+        whk_sec != NULL && cJSON_IsTrue(cJSON_GetObjectItem(whk_sec, "enable"));
     for (const cJSON *sec = root->child; sec != NULL; sec = sec->next) {
         const section_spec_t *spec = find_section(sec->string);
         if (write_section(store, sec, spec) != 0) {
             cJSON_Delete(root);
             return error_response(id, "STORAGE_FAILED",
                                   "persistent write failed", resp, resp_cap);
+        }
+        if (strcmp(spec->name, "mqtt") == 0 && !webhook_enabling &&
+            cJSON_IsTrue(cJSON_GetObjectItem(sec, "enable"))) {
+            if (store->write_u8(store->ctx, "push:mode", 0) != 0) {
+                cJSON_Delete(root);
+                return error_response(id, "STORAGE_FAILED",
+                                      "persistent write failed", resp,
+                                      resp_cap);
+            }
         }
     }
 

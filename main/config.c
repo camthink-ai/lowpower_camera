@@ -497,6 +497,22 @@ void cfg_get_str(const char *key, char *value, size_t length, const char *def)
     mutex_unlock();
 }
 
+esp_err_t cfg_try_get_u8(const char *key, uint8_t *value)
+{
+    mutex_lock();
+    esp_err_t err = get_u8(g_userHandle, key, value, 0);
+    mutex_unlock();
+    return err;
+}
+
+esp_err_t cfg_try_get_u32(const char *key, uint32_t *value)
+{
+    mutex_lock();
+    esp_err_t err = get_u32(g_userHandle, key, value, 0);
+    mutex_unlock();
+    return err;
+}
+
 void cfg_erase_key(const char *key)
 {
     mutex_lock();
@@ -1073,6 +1089,9 @@ esp_err_t cfg_get_mqtt_attr(mqttAttr_t *mqtt)
 {
     mutex_lock();
     memset(mqtt, 0, sizeof(mqttAttr_t));
+    /* Default to enabled (1) when KEY_MQTT_ENABLE is absent so legacy NVS
+     * upgrades and factory onboarding keep working until explicitly disabled. */
+    get_u8(g_userHandle, KEY_MQTT_ENABLE, &mqtt->enable, 1);
     get_str(g_userHandle, KEY_MQTT_HOST, mqtt->host, sizeof(mqtt->host), "");
     get_u32(g_userHandle, KEY_MQTT_PORT, &mqtt->port, 1883);
     get_str(g_userHandle, KEY_MQTT_TOPIC, mqtt->topic, sizeof(mqtt->topic), "");
@@ -1101,6 +1120,7 @@ esp_err_t cfg_set_mqtt_attr(mqttAttr_t *mqtt)
     }
 
     mutex_lock();
+    set_u8(g_userHandle, KEY_MQTT_ENABLE, mqtt->enable ? 1 : 0);
     set_u32(g_userHandle, KEY_MQTT_PORT, mqtt->port);
     set_str(g_userHandle, KEY_MQTT_HOST, mqtt->host);
     set_str(g_userHandle, KEY_MQTT_TOPIC, mqtt->topic);

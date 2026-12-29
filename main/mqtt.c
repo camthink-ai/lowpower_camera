@@ -212,6 +212,10 @@ esp_err_t mqtt_publish_node(queueNode_t *node)
     }
 
     cfg_get_mqtt_attr(&mqtt);
+    if (!mqtt.enable) {
+        ESP_LOGI(TAG, "MQTT is disabled (mqtt:enable=0); refusing publish");
+        return ESP_FAIL;
+    }
     if (mqtt.topic[0] == '\0') {
         ESP_LOGE(TAG, "MQTT topic is empty");
         return ESP_FAIL;
@@ -549,6 +553,13 @@ void mqtt_open(void)
 
 void mqtt_start(void)
 {
+    mqttAttr_t mqtt;
+    cfg_get_mqtt_attr(&mqtt);
+    if (!mqtt.enable) {
+        ESP_LOGI(TAG, "MQTT disabled (mqtt:enable=0); not starting client");
+        return;
+    }
+
     xSemaphoreTake(g_MQ.mutex, portMAX_DELAY);
     if (g_MQ.client) {
         xSemaphoreGive(g_MQ.mutex);
@@ -579,6 +590,13 @@ void mqtt_restart(void)
     xSemaphoreTake(g_MQ.mutex, portMAX_DELAY);
     if (g_MQ.client) {
         mqtt_esp_stop(&g_MQ);
+    }
+    mqttAttr_t mqtt;
+    cfg_get_mqtt_attr(&mqtt);
+    if (!mqtt.enable) {
+        ESP_LOGI(TAG, "MQTT disabled (mqtt:enable=0); not restarting client");
+        xSemaphoreGive(g_MQ.mutex);
+        return;
     }
     ESP_LOGI(TAG, "mqtt esp restart");
     mqtt_esp_start(&g_MQ);
