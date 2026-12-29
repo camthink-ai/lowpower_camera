@@ -30,6 +30,7 @@
 #include "pir.h"
 #include "ct_prov_app.h"
 #include "ct_prov_ble.h"
+#include "ct_prov_fragment.h"
 
 #define TAG "-->HTTP"  // Logging tag for HTTP module
 
@@ -636,37 +637,61 @@ static esp_err_t post_ctprov_handle(httpd_req_t *req)
     ESP_LOGI(TAG, "%s", req->uri);
     clear_timeout();
 
-    /* Per-request heap: the 4K response buffer returns to the RTOS heap
-     * between provisioning requests instead of living in .bss. */
-    char *ctprov_resp = malloc(4096 + 1);
-    if (ctprov_resp == NULL) {
+    if (req->content_len == 0 || req->content_len > CT_PROV_MAX_LOGICAL_PACKET) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, NULL);
+        return ESP_OK;
+    }
+
+    char *content = malloc(req->content_len);
+    if (content == NULL) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, NULL);
         return ESP_OK;
     }
-    if (req->content_len == 0 || req->content_len > 4096 + 1) {
-        free(ctprov_resp);
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, NULL);
+
+    /* Receive the full request body across arbitrary TCP segment boundaries. */
+    size_t received = 0;
+    int timeouts = 0;
+    while (received < req->content_len) {
+        const int r = httpd_req_recv(req, content + received,
+                                     req->content_len - received);
+        if (r > 0) {
+            received += (size_t)r;
+            continue;
+        }
+        if (r == HTTPD_SOCK_ERR_TIMEOUT && timeouts++ < 3) {
+            continue;
+        }
+        free(content);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+            httpd_resp_send_408(req);
+        } else {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, NULL);
+        }
+        return ESP_FAIL;
+    }
+
+    /* Per-request heap: the 4K response buffer returns to the RTOS heap
+     * between provisioning requests instead of living in .bss. */
+    char *ctprov_resp = malloc(CT_PROV_MAX_LOGICAL_PACKET + 1);
+    if (ctprov_resp == NULL) {
+        free(content);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, NULL);
         return ESP_OK;
     }
-    char *content = http_get_content_from_req(req);
-    if (content == NULL) {
-        free(ctprov_resp);
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, NULL);
-        return ESP_OK;
-    }
+
     const size_t n = ct_prov_app_handle_http(content, req->content_len,
                                               ctprov_resp,
-                                              4096 + 1);
-    http_free_content(content);
+                                              CT_PROV_MAX_LOGICAL_PACKET + 1);
+    free(content);
     if (n == 0) {
         free(ctprov_resp);
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, NULL);
         return ESP_OK;
     }
     httpd_resp_set_type(req, HTTPD_TYPE_JSON);
-    httpd_resp_send(req, ctprov_resp, n);
+    const esp_err_t send_err = httpd_resp_send(req, ctprov_resp, n);
     free(ctprov_resp);
-    return ESP_OK;
+    return send_err;
 }
 
 esp_err_t set_wifi_param_handle(httpd_req_t *req)
