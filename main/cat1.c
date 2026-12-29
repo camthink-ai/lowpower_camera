@@ -979,6 +979,9 @@ static void task_start_modem(void *pvParameters)
     //
     if (err != ESP_OK) {
         xEventGroupSetBits(g_cat1.event_group, CAT1_STA_DISCONNECT_BIT);
+        if (g_cat1.mode == MODE_CONFIG) {
+            push_stop();
+        }
     }
 
     //

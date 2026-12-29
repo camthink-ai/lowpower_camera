@@ -437,12 +437,42 @@ static esp_err_t get_value_from_nvs(const char *namespace, const char *key, nvs_
     return err;
 }
 
-void cfg_set_u8(const char *key, uint8_t value)
+esp_err_t cfg_try_set_u8(const char *key, uint8_t value)
 {
     mutex_lock();
-    set_u8(g_userHandle, key, value);
-    commit_cfg(g_userHandle);
+    esp_err_t err = set_u8(g_userHandle, key, value);
+    if (err == ESP_OK) {
+        err = commit_cfg(g_userHandle);
+    }
     mutex_unlock();
+    return err;
+}
+
+esp_err_t cfg_try_set_u32(const char *key, uint32_t value)
+{
+    mutex_lock();
+    esp_err_t err = set_u32(g_userHandle, key, value);
+    if (err == ESP_OK) {
+        err = commit_cfg(g_userHandle);
+    }
+    mutex_unlock();
+    return err;
+}
+
+esp_err_t cfg_try_set_str(const char *key, const char *value)
+{
+    mutex_lock();
+    esp_err_t err = set_str(g_userHandle, key, value);
+    if (err == ESP_OK) {
+        err = commit_cfg(g_userHandle);
+    }
+    mutex_unlock();
+    return err;
+}
+
+void cfg_set_u8(const char *key, uint8_t value)
+{
+    (void)cfg_try_set_u8(key, value);
 }
 
 void cfg_set_i8(const char *key, int8_t value)
@@ -455,18 +485,12 @@ void cfg_set_i8(const char *key, int8_t value)
 
 void cfg_set_u32(const char *key, uint32_t value)
 {
-    mutex_lock();
-    set_u32(g_userHandle, key, value);
-    commit_cfg(g_userHandle);
-    mutex_unlock();
+    (void)cfg_try_set_u32(key, value);
 }
 
 void cfg_set_str(const char *key, const char *value)
 {
-    mutex_lock();
-    set_str(g_userHandle, key, value);
-    commit_cfg(g_userHandle);
-    mutex_unlock();
+    (void)cfg_try_set_str(key, value);
 }
 
 void cfg_get_u8(const char *key, uint8_t *value, uint8_t def)
@@ -495,6 +519,22 @@ void cfg_get_str(const char *key, char *value, size_t length, const char *def)
     mutex_lock();
     get_str(g_userHandle, key, value, length, def);
     mutex_unlock();
+}
+
+esp_err_t cfg_try_get_u8(const char *key, uint8_t *value)
+{
+    mutex_lock();
+    esp_err_t err = get_u8(g_userHandle, key, value, 0);
+    mutex_unlock();
+    return err;
+}
+
+esp_err_t cfg_try_get_u32(const char *key, uint32_t *value)
+{
+    mutex_lock();
+    esp_err_t err = get_u32(g_userHandle, key, value, 0);
+    mutex_unlock();
+    return err;
 }
 
 void cfg_erase_key(const char *key)
@@ -614,6 +654,7 @@ static int do_fset_cmd(int argc, char **argv)
 {
     const char *key[] = {KEY_DEVICE_MAC, KEY_DEVICE_SN, KEY_DEVICE_HVER, KEY_DEVICE_MODEL, KEY_DEVICE_COUNTRY, KEY_DEVICE_SECRETKEY};
     uint8_t i, n;
+    esp_err_t err = ESP_OK;
     n = sizeof(key) / sizeof(key[0]);
 
     if (argc < 2) {
@@ -628,12 +669,26 @@ static int do_fset_cmd(int argc, char **argv)
         mutex_lock();
         if (argc == 2) {
             printf("erase %s\n", key[i]);
-            nvs_erase_key(g_factoryHandle, key[i]);
+            err = nvs_erase_key(g_factoryHandle, key[i]);
+            if (err == ESP_OK) {
+                err = commit_cfg(g_factoryHandle);
+            }
         } else {
-            set_str(g_factoryHandle, key[i], argv[2]);
+            err = set_str(g_factoryHandle, key[i], argv[2]);
+            if (err == ESP_OK) {
+                err = commit_cfg(g_factoryHandle);
+            }
         }
-        commit_cfg(g_factoryHandle);
         mutex_unlock();
+        if (err != ESP_OK) {
+            /* A failed set/commit must be visible on the console stream: the
+             * factory tool verifies via same-session fget, which reads the NVS
+             * RAM cache and still passes when only the flash commit failed.
+             * Returning ESP_OK here shipped devices whose factory fields
+             * vanished on the next power-cycle (2026-08 / 2026-10 incidents). */
+            printf("fset %s failed: %s\n", key[i], esp_err_to_name(err));
+            return err;
+        }
     } else {
         goto USAGE;
     }
@@ -677,6 +732,18 @@ static int do_sleep_cmd(int argc, char **argv)
 static int do_version_cmd(int argc, char **argv)
 {
     printf("%s\n", system_get_version());
+    return ESP_OK;
+}
+
+static int do_ps_cmd(int argc, char **argv)
+{
+    system_show_taskinfo();
+    return ESP_OK;
+}
+
+static int do_mem_cmd(int argc, char **argv)
+{
+    system_show_heapinfo(argc > 1 && strcmp(argv[1], "task") == 0);
     return ESP_OK;
 }
 
@@ -778,6 +845,8 @@ static esp_console_cmd_t g_cmd[] = {
     ESP_CONSOLE_CMD_INIT("reboot", "system restart", NULL, do_reboot_cmd, NULL),
     ESP_CONSOLE_CMD_INIT("sleep", "system sleep", NULL, do_sleep_cmd, NULL),
     ESP_CONSOLE_CMD_INIT("version", "system software version", NULL, do_version_cmd, NULL),
+    ESP_CONSOLE_CMD_INIT("ps", "show RTOS task info", NULL, do_ps_cmd, NULL),
+    ESP_CONSOLE_CMD_INIT("mem", "show heap info: mem | mem task", NULL, do_mem_cmd, NULL),
     ESP_CONSOLE_CMD_INIT("schedule", "set schedule time, default 03:00:00", NULL, do_schetime_cmd, NULL),
     ESP_CONSOLE_CMD_INIT("cat1", "cat1 status", NULL, do_cat1_cmd, NULL),
     ESP_CONSOLE_CMD_INIT("tz", "set time zone", NULL, do_tz_cmd, NULL),
@@ -1044,6 +1113,9 @@ esp_err_t cfg_get_mqtt_attr(mqttAttr_t *mqtt)
 {
     mutex_lock();
     memset(mqtt, 0, sizeof(mqttAttr_t));
+    /* Default to enabled (1) when KEY_MQTT_ENABLE is absent so legacy NVS
+     * upgrades and factory onboarding keep working until explicitly disabled. */
+    get_u8(g_userHandle, KEY_MQTT_ENABLE, &mqtt->enable, 1);
     get_str(g_userHandle, KEY_MQTT_HOST, mqtt->host, sizeof(mqtt->host), "");
     get_u32(g_userHandle, KEY_MQTT_PORT, &mqtt->port, 1883);
     get_str(g_userHandle, KEY_MQTT_TOPIC, mqtt->topic, sizeof(mqtt->topic), "");
@@ -1072,6 +1144,7 @@ esp_err_t cfg_set_mqtt_attr(mqttAttr_t *mqtt)
     }
 
     mutex_lock();
+    set_u8(g_userHandle, KEY_MQTT_ENABLE, mqtt->enable ? 1 : 0);
     set_u32(g_userHandle, KEY_MQTT_PORT, mqtt->port);
     set_str(g_userHandle, KEY_MQTT_HOST, mqtt->host);
     set_str(g_userHandle, KEY_MQTT_TOPIC, mqtt->topic);

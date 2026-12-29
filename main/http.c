@@ -17,7 +17,9 @@
 #include "sleep.h"
 #include "ota.h"
 #include "misc.h"
+#if CONFIG_CT_NET_HALOW
 #include "morse.h"
+#endif
 #include "s2j.h"
 #include "cat1.h"
 #include "ping.h"
@@ -26,6 +28,9 @@
 #include "session_log.h"
 #include "utils.h"
 #include "pir.h"
+#include "ct_prov_app.h"
+#include "ct_prov_ble.h"
+#include "ct_prov_fragment.h"
 
 #define TAG "-->HTTP"  // Logging tag for HTTP module
 
@@ -621,6 +626,74 @@ esp_err_t get_wifi_param_handle(httpd_req_t *req)
     return ESP_OK;
 }
 
+/*
+ * CT-Prov softAP HTTP binding: one complete request envelope in, one
+ * response envelope out (same op set and semantics as the BLE transport,
+ * no fragmentation). Oversized or undecodable bodies answer 400.
+ */
+
+static esp_err_t post_ctprov_handle(httpd_req_t *req)
+{
+    ESP_LOGI(TAG, "%s", req->uri);
+    clear_timeout();
+
+    if (req->content_len == 0 || req->content_len > CT_PROV_MAX_LOGICAL_PACKET) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, NULL);
+        return ESP_OK;
+    }
+
+    char *content = malloc(req->content_len);
+    if (content == NULL) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, NULL);
+        return ESP_OK;
+    }
+
+    /* Receive the full request body across arbitrary TCP segment boundaries. */
+    size_t received = 0;
+    int timeouts = 0;
+    while (received < req->content_len) {
+        const int r = httpd_req_recv(req, content + received,
+                                     req->content_len - received);
+        if (r > 0) {
+            received += (size_t)r;
+            continue;
+        }
+        if (r == HTTPD_SOCK_ERR_TIMEOUT && timeouts++ < 3) {
+            continue;
+        }
+        free(content);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+            httpd_resp_send_408(req);
+        } else {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, NULL);
+        }
+        return ESP_FAIL;
+    }
+
+    /* Per-request heap: the 4K response buffer returns to the RTOS heap
+     * between provisioning requests instead of living in .bss. */
+    char *ctprov_resp = malloc(CT_PROV_MAX_LOGICAL_PACKET + 1);
+    if (ctprov_resp == NULL) {
+        free(content);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, NULL);
+        return ESP_OK;
+    }
+
+    const size_t n = ct_prov_app_handle_http(content, req->content_len,
+                                              ctprov_resp,
+                                              CT_PROV_MAX_LOGICAL_PACKET + 1);
+    free(content);
+    if (n == 0) {
+        free(ctprov_resp);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, NULL);
+        return ESP_OK;
+    }
+    httpd_resp_set_type(req, HTTPD_TYPE_JSON);
+    const esp_err_t send_err = httpd_resp_send(req, ctprov_resp, n);
+    free(ctprov_resp);
+    return send_err;
+}
+
 esp_err_t set_wifi_param_handle(httpd_req_t *req)
 {
     ESP_LOGI(TAG, "%s", req->uri);
@@ -736,7 +809,9 @@ esp_err_t set_dev_info_handle(httpd_req_t *req)
         s2j_struct_get_basic_element(device, json, string, apIp);
 
         if (netModule_is_mmwifi()) {
+#if CONFIG_CT_NET_HALOW
             mm_wifi_set_country_code(device->countryCode);
+#endif
 
         }
 
@@ -807,6 +882,10 @@ esp_err_t set_mqtt_param_handle(httpd_req_t *req)
         s2j_struct_get_basic_element(mqtt, json, string, caName);
         s2j_struct_get_basic_element(mqtt, json, string, certName);
         s2j_struct_get_basic_element(mqtt, json, string, keyName);
+        /* Web UI has no separate MQTT enable toggle: saving MQTT settings
+         * while using the Web console re-enables MQTT so a prior CT-Prov
+         * mqtt.enable=false does not silently block it. */
+        mqtt->enable = 1;
         http_send_json_response(req, RES_OK);
         cfg_set_mqtt_attr(mqtt);
         s2j_delete_struct_obj(mqtt);
@@ -1639,6 +1718,9 @@ esp_err_t set_push_mode_handle(httpd_req_t *req)
         if (mode_item && cJSON_IsNumber(mode_item)) {
             uint8_t mode = (uint8_t)mode_item->valueint;
             cfg_set_u8(KEY_PUSH_MODE, mode);
+            if (mode == 0) {
+                cfg_set_u8(KEY_MQTT_ENABLE, 1);
+            }
             http_send_json_response(req, RES_OK);
         } else {
             http_send_json_response(req, RES_FAIL);
@@ -1651,6 +1733,11 @@ esp_err_t set_push_mode_handle(httpd_req_t *req)
 }
 
 static const httpd_uri_t g_webHandlers[] = {
+    {
+        .uri = "/api/v1/ctprov",
+        .method = HTTP_POST,
+        .handler = post_ctprov_handle,
+    },
     {
         .uri = "/",
         .method = HTTP_GET,
@@ -1911,7 +1998,9 @@ static esp_err_t web_server_start(uint16_t port)
     config.lru_purge_enable = true;
     config.keep_alive_enable = true;
     config.server_port = port;
-    config.stack_size = 16384;
+    /* Measured HWM peaked at ~1.2K used; 6K leaves room for browser
+     * sessions (JSON handlers + cert upload) the bench capture never ran. */
+    config.stack_size = 6144;
     ESP_LOGI(TAG, "Starting server on port: '%d'", config.server_port);
     if (httpd_start(&g_webServer, &config) == ESP_OK) {
         for (i = 0; i < config.max_uri_handlers; i++) {
@@ -1960,6 +2049,12 @@ static esp_err_t stream_server_start(uint16_t port)
 static void timer_cb(void *arg)
 {
     mdHttp_t *http = (mdHttp_t *)arg;
+    /* Hold the 5-minute no-operation sleep timer while a CT-Prov BLE client
+     * is connected; once it disconnects, the countdown restarts from zero. */
+    if (ct_prov_ble_client_connected()) {
+        http->webTimeoutSeconds = 0;
+        return;
+    }
     if (http->webTimeoutSeconds++ >= WEB_TIMEOUT_SECONDS) {
         ESP_LOGI(TAG, "web has nothing to do over %ds, will go to sleep", WEB_TIMEOUT_SECONDS);
         sleep_set_event_bits(SLEEP_NO_OPERATION_TIMEOUT_BIT);

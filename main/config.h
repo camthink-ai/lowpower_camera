@@ -87,6 +87,7 @@ extern "C" {
 #define KEY_MQTT_HOST       "mqtt:host"
 #define KEY_MQTT_PORT       "mqtt:port"
 #define KEY_MQTT_TOPIC      "mqtt:topic"
+#define MQTT_DEFAULT_TOPIC  "NE101SensingCam/Snapshot"
 #define KEY_MQTT_CLIENT_ID  "mqtt:clientId"
 #define KEY_MQTT_QOS        "mqtt:qos"
 #define KEY_MQTT_USER       "mqtt:user"
@@ -222,6 +223,7 @@ typedef struct uploadAttr {
  * MQTT connection attributes structure
  */
 typedef struct mqttAttr {
+    uint8_t enable;
     char host[MAX_LEN_128];
     char topic[MAX_LEN_128];
     char user[MAX_LEN_128];
@@ -313,10 +315,15 @@ void cfg_set_u8(const char *key, uint8_t value);
 void cfg_set_i8(const char *key, int8_t value);
 void cfg_set_u32(const char *key, uint32_t value);
 void cfg_set_str(const char *key, const char *value);
+esp_err_t cfg_try_set_u8(const char *key, uint8_t value);
+esp_err_t cfg_try_set_u32(const char *key, uint32_t value);
+esp_err_t cfg_try_set_str(const char *key, const char *value);
 void cfg_get_u8(const char *key, uint8_t *value, uint8_t def);
 void cfg_get_i8(const char *key, int8_t *value, int8_t def);
 void cfg_get_u32(const char *key, uint32_t *value, uint32_t def);
 void cfg_get_str(const char *key, char *value, size_t length, const char *def);
+esp_err_t cfg_try_get_u8(const char *key, uint8_t *value);
+esp_err_t cfg_try_get_u32(const char *key, uint32_t *value);
 void cfg_erase_key(const char *key);
 
 esp_err_t cfg_import(char *data, size_t len);

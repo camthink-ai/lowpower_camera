@@ -48,6 +48,21 @@ void wifi_close(void);
 esp_err_t wifi_sta_reconnect(const char *ssid, const char *password);
 
 /**
+ * Perform a blocking 2.4G Wi-Fi scan coordinated with STA auto-reconnect.
+ * Pauses the STA retry timer and aborts an in-progress STA association when
+ * esp_wifi_scan_start() reports ESP_ERR_WIFI_STATE, then resumes STA retry
+ * scheduling afterward if STA is still wanted and disconnected.
+ *
+ * @param cfg     Optional ESP-IDF scan config (may be NULL)
+ * @param records Caller-provided array to receive AP records
+ * @param count   In: capacity of records; Out: number of records written
+ * @return ESP_OK on success, error code otherwise
+ */
+esp_err_t wifi_scan_blocking(const wifi_scan_config_t *cfg,
+                             wifi_ap_record_t *records,
+                             uint16_t *count);
+
+/**
  * Scan for available WiFi networks
  * @param list Output parameter for network list
  * @return ESP_OK on success, error code otherwise

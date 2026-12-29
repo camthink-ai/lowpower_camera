@@ -7,15 +7,18 @@
 #include <string.h>
 #include "cJSON.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "freertos/event_groups.h"
 #include "config.h"
 #include "system.h"
+#include "sleep.h"
 #include "mqtt.h"
 #include "webhook.h"
 #include "push.h"
+#include "utils.h"
 #include "storage.h"
 #include "camera.h"
 
@@ -30,7 +33,18 @@ static EventGroupHandle_t g_eventGroup = NULL;
 static QueueHandle_t g_in = NULL;
 static QueueHandle_t g_out = NULL;
 static TaskHandle_t g_taskHandle = NULL;
+static esp_timer_handle_t s_restart_timer = NULL;
 static bool g_isRunning = false;
+
+static void push_restart_timer_cb(void *arg)
+{
+    (void)arg;
+    if (sleep_is_entering_deep_sleep() || !g_isRunning) {
+        ESP_LOGI(TAG, "Skipping deferred push restart");
+        return;
+    }
+    push_restart();
+}
 
 static RTC_DATA_ATTR int g_send_total = 0;
 static RTC_DATA_ATTR int g_send_success = 0;
@@ -40,6 +54,13 @@ static uint8_t get_push_mode(void)
     uint8_t mode = 0;
     cfg_get_u8(KEY_PUSH_MODE, &mode, 0);
     return mode;
+}
+
+static bool is_mqtt_enabled(void)
+{
+    uint8_t enable = 1;
+    cfg_get_u8(KEY_MQTT_ENABLE, &enable, 1);
+    return enable != 0;
 }
 
 static void push_task(void *arg)
@@ -70,9 +91,11 @@ static void push_task(void *arg)
                         res = (webhook_publish(json_str) == 0) ? ESP_OK : ESP_FAIL;
                         cJSON_free(json_str);
                     }
-                } else {
+                } else if (is_mqtt_enabled()) {
                     // MQTT mode
                     res = mqtt_publish_node(node);
+                } else {
+                    ESP_LOGI(TAG, "MQTT disabled (mqtt:enable=0); skipping publish");
                 }
 
                 if (res != ESP_OK) {
@@ -110,9 +133,14 @@ void push_open(QueueHandle_t in, QueueHandle_t out)
 
     mqtt_open();
     webhook_open();
+    const esp_timer_create_args_t restart_timer_args = {
+        .callback = push_restart_timer_cb,
+        .name = "push_restart",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&restart_timer_args, &s_restart_timer));
     g_eventGroup = xEventGroupCreate();
     xEventGroupClearBits(g_eventGroup, PUSH_READY_BIT | PUSH_EXIT_BIT);
-    xTaskCreatePinnedToCore(push_task, TAG, 8 * 1024, NULL, 4, &g_taskHandle, 1);
+    xTaskCreatePinnedToCore(push_task, TAG, 6 * 1024, NULL, 4, &g_taskHandle, 1);
     g_isRunning = true;
 }
 
@@ -134,9 +162,13 @@ void push_start(void)
         ESP_LOGI(TAG, "starting in Webhook mode");
         webhook_start();
         push_ready();
-    } else {
+    } else if (is_mqtt_enabled()) {
         ESP_LOGI(TAG, "starting in MQTT mode");
         mqtt_start();
+    } else {
+        ESP_LOGI(TAG, "MQTT disabled (mqtt:enable=0); skipping MQTT start");
+        mqtt_stop();
+        push_exit();
     }
 }
 
@@ -144,18 +176,28 @@ void push_stop(void)
 {
     if (!g_isRunning) return;
 
+    if (s_restart_timer) {
+        (void)esp_timer_stop(s_restart_timer);
+    }
     if (get_push_mode() == 1) {
         ESP_LOGI(TAG, "stopping Webhook mode");
         webhook_stop();
     } else {
         ESP_LOGI(TAG, "stopping MQTT mode");
-        mqtt_stop();
     }
+    /* Always stop any running MQTT client in case push:mode or mqtt:enable
+     * changed before push_restart(). */
+    mqtt_stop();
     push_exit();
 }
 
 void push_close(void)
 {
+    if (s_restart_timer) {
+        (void)esp_timer_stop(s_restart_timer);
+        esp_timer_delete(s_restart_timer);
+        s_restart_timer = NULL;
+    }
     if (g_taskHandle) {
         vTaskDelete(g_taskHandle);
         g_taskHandle = NULL;
@@ -171,4 +213,19 @@ void push_restart(void)
 {
     push_stop();
     push_start();
+}
+
+void push_restart_async(void)
+{
+    if (!g_isRunning || s_restart_timer == NULL) {
+        return;
+    }
+    /* Coalesce repeated triggers and execute outside the caller's task
+     * (e.g. esp-mqtt's event callback). */
+    (void)esp_timer_stop(s_restart_timer);
+    esp_err_t err = esp_timer_start_once(s_restart_timer, 1);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to schedule deferred push restart: %s",
+                 esp_err_to_name(err));
+    }
 }
