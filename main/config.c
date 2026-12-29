@@ -437,12 +437,42 @@ static esp_err_t get_value_from_nvs(const char *namespace, const char *key, nvs_
     return err;
 }
 
-void cfg_set_u8(const char *key, uint8_t value)
+esp_err_t cfg_try_set_u8(const char *key, uint8_t value)
 {
     mutex_lock();
-    set_u8(g_userHandle, key, value);
-    commit_cfg(g_userHandle);
+    esp_err_t err = set_u8(g_userHandle, key, value);
+    if (err == ESP_OK) {
+        err = commit_cfg(g_userHandle);
+    }
     mutex_unlock();
+    return err;
+}
+
+esp_err_t cfg_try_set_u32(const char *key, uint32_t value)
+{
+    mutex_lock();
+    esp_err_t err = set_u32(g_userHandle, key, value);
+    if (err == ESP_OK) {
+        err = commit_cfg(g_userHandle);
+    }
+    mutex_unlock();
+    return err;
+}
+
+esp_err_t cfg_try_set_str(const char *key, const char *value)
+{
+    mutex_lock();
+    esp_err_t err = set_str(g_userHandle, key, value);
+    if (err == ESP_OK) {
+        err = commit_cfg(g_userHandle);
+    }
+    mutex_unlock();
+    return err;
+}
+
+void cfg_set_u8(const char *key, uint8_t value)
+{
+    (void)cfg_try_set_u8(key, value);
 }
 
 void cfg_set_i8(const char *key, int8_t value)
@@ -455,18 +485,12 @@ void cfg_set_i8(const char *key, int8_t value)
 
 void cfg_set_u32(const char *key, uint32_t value)
 {
-    mutex_lock();
-    set_u32(g_userHandle, key, value);
-    commit_cfg(g_userHandle);
-    mutex_unlock();
+    (void)cfg_try_set_u32(key, value);
 }
 
 void cfg_set_str(const char *key, const char *value)
 {
-    mutex_lock();
-    set_str(g_userHandle, key, value);
-    commit_cfg(g_userHandle);
-    mutex_unlock();
+    (void)cfg_try_set_str(key, value);
 }
 
 void cfg_get_u8(const char *key, uint8_t *value, uint8_t def)

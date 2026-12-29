@@ -54,28 +54,24 @@ static SemaphoreHandle_t s_dispatch_mux;
 
 /* ---- NVS adapters for components/ct_prov_config ------------------------ */
 
-/* cfg_set_* log failures internally and give no status, so the store cannot
- * report one; STORAGE_FAILED stays a component-level guard for stores that
- * can (and for the host tests). */
+/* Propagate NVS write/commit failures so config.set returns STORAGE_FAILED
+ * instead of falsely acknowledging ok=true when flash storage fails. */
 static int store_str(void *ctx, const char *key, const char *value)
 {
     (void)ctx;
-    cfg_set_str(key, value);
-    return 0;
+    return cfg_try_set_str(key, value) == ESP_OK ? 0 : -1;
 }
 
 static int store_u8(void *ctx, const char *key, uint8_t value)
 {
     (void)ctx;
-    cfg_set_u8(key, value);
-    return 0;
+    return cfg_try_set_u8(key, value) == ESP_OK ? 0 : -1;
 }
 
 static int store_u32(void *ctx, const char *key, uint32_t value)
 {
     (void)ctx;
-    cfg_set_u32(key, value);
-    return 0;
+    return cfg_try_set_u32(key, value) == ESP_OK ? 0 : -1;
 }
 
 static const ct_prov_store_t s_store = {

@@ -37,11 +37,13 @@ typedef struct {
 static wrec_t g_w[W_MAX];
 static int g_wn;
 static int g_wfail; /* nonzero: every write fails */
+static const char *g_wfail_key; /* if set, only this key fails */
 
 static void w_reset(void)
 {
     g_wn = 0;
     g_wfail = 0;
+    g_wfail_key = NULL;
     memset(g_w, 0, sizeof(g_w));
 }
 
@@ -68,11 +70,17 @@ static void w_record(const char *key, const char *val)
     }
 }
 
+static int w_should_fail(const char *key)
+{
+    return g_wfail ||
+           (g_wfail_key != NULL && strcmp(g_wfail_key, key) == 0);
+}
+
 static int w_str(void *ctx, const char *key, const char *value)
 {
     (void)ctx;
     w_record(key, value);
-    return g_wfail ? -1 : 0;
+    return w_should_fail(key) ? -1 : 0;
 }
 
 static int w_u8(void *ctx, const char *key, uint8_t value)
@@ -81,7 +89,7 @@ static int w_u8(void *ctx, const char *key, uint8_t value)
     char buf[8];
     snprintf(buf, sizeof(buf), "%u", (unsigned)value);
     w_record(key, buf);
-    return g_wfail ? -1 : 0;
+    return w_should_fail(key) ? -1 : 0;
 }
 
 static int w_u32(void *ctx, const char *key, uint32_t value)
@@ -90,7 +98,7 @@ static int w_u32(void *ctx, const char *key, uint32_t value)
     char buf[12];
     snprintf(buf, sizeof(buf), "%lu", (unsigned long)value);
     w_record(key, buf);
-    return g_wfail ? -1 : 0;
+    return w_should_fail(key) ? -1 : 0;
 }
 
 static const ct_prov_store_t k_store = {
@@ -350,23 +358,42 @@ static void test_set_storage_failed(void)
 {
     static char scratch[2048];
     static char resp[RESP_CAP];
-    w_reset();
-    g_wfail = 1;
-    const size_t n = ct_prov_config_set_response(
-        27, "{\"wifi\":{\"ssid\":\"Home\"}}", &k_store, scratch,
-        sizeof(scratch), resp, sizeof(resp));
-    CHECK(n > 0, "storage", "response length %zu", n);
-    cJSON *root = cJSON_Parse(resp);
-    CHECK(root != NULL, "storage", "parse");
-    if (root != NULL) {
-        err(root, "storage", "STORAGE_FAILED");
-        cJSON_Delete(root);
+    static const struct {
+        const char *ctx;
+        const char *payload;
+        const char *fail_key;
+    } cases[] = {
+        {"storage-str", "{\"wifi\":{\"ssid\":\"Home\"}}", "wifi:ssid"},
+        {"storage-u8",
+         "{\"mqtt\":{\"enable\":true,\"host\":\"h.example.com\",\"port\":1883}}",
+         "mqtt:enable"},
+        {"storage-u32",
+         "{\"mqtt\":{\"enable\":true,\"host\":\"h.example.com\",\"port\":1883}}",
+         "mqtt:port"},
+        {"storage-push-mode",
+         "{\"mqtt\":{\"enable\":true,\"host\":\"h.example.com\",\"port\":1883}}",
+         "push:mode"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        w_reset();
+        g_wfail_key = cases[i].fail_key;
+        const size_t n = ct_prov_config_set_response(
+            27 + (int64_t)i, cases[i].payload, &k_store, scratch,
+            sizeof(scratch), resp, sizeof(resp));
+        CHECK(n > 0, cases[i].ctx, "response length %zu", n);
+        cJSON *root = cJSON_Parse(resp);
+        CHECK(root != NULL, cases[i].ctx, "parse");
+        if (root != NULL) {
+            err(root, cases[i].ctx, "STORAGE_FAILED");
+            cJSON_Delete(root);
+        }
     }
 }
 
 static void test_set_mqtt_disable_and_webhook_coord(void)
 {
-    /* Disabling MQTT writes mqtt:enable=0 without disturbing push:mode. */
+    /* Disabling MQTT writes mqtt:enable=0 without disturbing push:mode;
+     * omitting topic still backfills the usable default topic. */
     cJSON *root = do_set(
         "{\"mqtt\":{\"enable\":false,\"host\":\"h.example.com\",\"port\":1883}}",
         28);
@@ -378,6 +405,25 @@ static void test_set_mqtt_disable_and_webhook_coord(void)
               "set-mqtt-off", "mqtt:enable written as 0");
         CHECK(w_calls("push:mode") == 0, "set-mqtt-off",
               "push:mode untouched when disabling mqtt");
+        CHECK(w_val("mqtt:topic") != NULL &&
+                  strcmp(w_val("mqtt:topic"), "NE101SensingCam/Snapshot") == 0,
+              "set-mqtt-off", "omitted topic defaults to NE101SensingCam/Snapshot");
+        cJSON_Delete(root);
+    }
+
+    /* Protocol-doc minimal enabled MQTT without topic (and with empty topic)
+     * must persist a usable default publish topic. */
+    root = do_set(
+        "{\"mqtt\":{\"enable\":true,\"host\":\"h.example.com\",\"port\":8883,"
+        "\"tls\":true,\"topic\":\"\"}}",
+        30);
+    CHECK(root != NULL, "set-mqtt-empty-topic", "parse");
+    if (root != NULL) {
+        ok_data(root, "set-mqtt-empty-topic");
+        CHECK(w_val("mqtt:topic") != NULL &&
+                  strcmp(w_val("mqtt:topic"), "NE101SensingCam/Snapshot") == 0,
+              "set-mqtt-empty-topic",
+              "empty topic falls back to NE101SensingCam/Snapshot");
         cJSON_Delete(root);
     }
 

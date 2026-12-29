@@ -15,6 +15,7 @@ void push_ready(void);
 void push_exit(void);
 void push_close(void);
 void push_restart(void);
+void push_restart_async(void);
 
 #ifdef __cplusplus
 }

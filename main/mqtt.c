@@ -113,6 +113,7 @@ static esp_err_t mqtt_event_handler_cb(esp_mqtt_event_handle_t event, void *hand
                 if (onboarding_handle_config(event->data, event->data_len, &mqtt_changed) == ESP_OK) {
                     if (mqtt_changed) {
                         ESP_LOGI(TAG, "MQTT config changed, restarting with new broker");
+                        (void)esp_timer_stop(s_restart_timer);
                         esp_timer_start_once(s_restart_timer, 1);
                     } else {
                         ESP_LOGI(TAG, "Config applied, no MQTT change needed");
@@ -217,8 +218,12 @@ esp_err_t mqtt_publish_node(queueNode_t *node)
         return ESP_FAIL;
     }
     if (mqtt.topic[0] == '\0') {
-        ESP_LOGE(TAG, "MQTT topic is empty");
-        return ESP_FAIL;
+        if (g_MQ.useOnboardingDefault) {
+            ESP_LOGE(TAG, "MQTT topic is empty");
+            return ESP_FAIL;
+        }
+        snprintf(mqtt.topic, sizeof(mqtt.topic), "%s", MQTT_DEFAULT_TOPIC);
+        ESP_LOGW(TAG, "MQTT topic empty; using default topic: %s", mqtt.topic);
     }
 
     char *json_str = push_build_json_payload(node);
@@ -268,11 +273,10 @@ static void mqtt_esp_config(mdMqtt_t *m)
     c->broker.address.transport = m->mqtt.tlsEnable ? MQTT_TRANSPORT_OVER_SSL : MQTT_TRANSPORT_OVER_TCP;
     c->credentials.username = m->mqtt.user;
     c->credentials.client_id = m->mqtt.clientId;
-    /* Plain-TCP sessions dispatch from a 4K stack fine; TLS (mbedtls
-     * handshake + cert parse) uses esp-mqtt's own default of 6144, which
-     * keeps the contiguous-block requirement inside what a fragmented
-     * config-mode heap can still provide. */
-    c->task.stack_size = m->mqtt.tlsEnable ? (6 * 1024) : (4 * 1024);
+    /* Keep esp-mqtt's 6 KB default stack for both plain-TCP and TLS sessions
+     * so event dispatch, cJSON onboarding callbacks, NVS writes, and mbedtls
+     * all run with comfortable stack headroom. */
+    c->task.stack_size = 6 * 1024;
     c->network.disable_auto_reconnect = true;
     if (strlen(m->mqtt.password)) {
         c->credentials.authentication.password = m->mqtt.password;
@@ -422,28 +426,55 @@ static int mqtttest_tcp_probe(mdMqtt_t *m)
     tv.tv_sec = 5;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
+    const bool has_auth = (m->mqtt.user[0] != '\0');
+    const char *fields[3] = { cid, m->mqtt.user, m->mqtt.password };
+    const int nfields = has_auth ? 3 : 1;
+
+    /* Variable header (10 bytes) + length-prefixed payload fields. */
+    size_t rem_len = 10;
+    for (int i = 0; i < nfields; i++) {
+        rem_len += 2 + strlen(fields[i]);
+    }
+
+    /* MQTT v3.1.1 §2.2.3 base-128 Remaining Length encoding (1..4 bytes). */
+    uint8_t rem_enc[4];
+    size_t rem_enc_len = 0;
+    size_t x = rem_len;
+    do {
+        uint8_t enc = (uint8_t)(x % 128);
+        x /= 128;
+        if (x > 0) {
+            enc |= 0x80;
+        }
+        rem_enc[rem_enc_len++] = enc;
+    } while (x > 0 && rem_enc_len < sizeof(rem_enc));
+
     uint8_t pkt[384];
+    if (x > 0 || 1 + rem_enc_len + rem_len > sizeof(pkt)) {
+        printf("mqtttest: CONNECT packet too large (%zu bytes)\n",
+               1 + rem_enc_len + rem_len);
+        close(s);
+        return ESP_FAIL;
+    }
+
     size_t n = 0;
-    pkt[n++] = 0x10; /* CONNECT, remaining length patched below */
-    pkt[n++] = 0;    /* remaining length */
-    size_t vh = n;
+    pkt[n++] = 0x10; /* CONNECT */
+    memcpy(&pkt[n], rem_enc, rem_enc_len);
+    n += rem_enc_len;
     pkt[n++] = 0x00; pkt[n++] = 0x04;
     memcpy(&pkt[n], "MQTT", 4);
     n += 4;
     pkt[n++] = 0x04;  /* protocol level 4 (v3.1.1) */
-    bool has_auth = (m->mqtt.user[0] != '\0');
     pkt[n++] = has_auth ? 0xC2 : 0x02; /* clean session [+ username + password] */
     pkt[n++] = 0x00; pkt[n++] = 0x3C; /* keep-alive 60s */
     /* payload: client id, then optional username and password */
-    const char *fields[3] = { cid, m->mqtt.user, m->mqtt.password };
-    for (int i = 0; i < (has_auth ? 3 : 1); i++) {
+    for (int i = 0; i < nfields; i++) {
         size_t l = strlen(fields[i]);
         pkt[n++] = (uint8_t) (l >> 8);
         pkt[n++] = (uint8_t) l;
         memcpy(&pkt[n], fields[i], l);
         n += l;
     }
-    pkt[vh - 1] = (uint8_t) (n - 2);
 
     if (send(s, pkt, n, 0) != (int) n) {
         printf("mqtttest: send failed, errno %d\n", errno);
@@ -553,9 +584,9 @@ void mqtt_open(void)
 
 void mqtt_start(void)
 {
-    mqttAttr_t mqtt;
-    cfg_get_mqtt_attr(&mqtt);
-    if (!mqtt.enable) {
+    uint8_t enable = 1;
+    cfg_get_u8(KEY_MQTT_ENABLE, &enable, 1);
+    if (!enable) {
         ESP_LOGI(TAG, "MQTT disabled (mqtt:enable=0); not starting client");
         return;
     }
@@ -591,9 +622,9 @@ void mqtt_restart(void)
     if (g_MQ.client) {
         mqtt_esp_stop(&g_MQ);
     }
-    mqttAttr_t mqtt;
-    cfg_get_mqtt_attr(&mqtt);
-    if (!mqtt.enable) {
+    uint8_t enable = 1;
+    cfg_get_u8(KEY_MQTT_ENABLE, &enable, 1);
+    if (!enable) {
         ESP_LOGI(TAG, "MQTT disabled (mqtt:enable=0); not restarting client");
         xSemaphoreGive(g_MQ.mutex);
         return;

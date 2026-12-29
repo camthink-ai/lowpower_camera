@@ -692,6 +692,20 @@ static void apply_trigger_config(cJSON *root, uint8_t *trigger_mode, pirAttr_t *
     sanitize_trigger_config(trigger_mode, pir);
 }
 
+/* Working buffer for onboarding_handle_config(), heap-allocated so the
+ * esp-mqtt event task stack never holds ~5.2 KB of old/new config structs. */
+typedef union {
+    struct { mqttAttr_t old_v, cur; } mqtt;
+    struct { imgAttr_t old_v, cur; } img;
+    struct { lightAttr_t old_v, cur; } light;
+    struct { capAttr_t old_v, cur; } cap;
+    struct { uploadAttr_t old_v, cur; } upload;
+    struct { pirAttr_t old_v, cur; } pir;
+    struct { webhookAttr_t old_v, cur; } webhook;
+    struct { deviceInfo_t old_v, cur; } device;
+    struct { wifiAttr_t old_v, cur; } wifi;
+} onboarding_work_t;
+
 /* ------------------------------------------------------------------ */
 esp_err_t onboarding_handle_config(const char *data, size_t len, bool *mqtt_changed)
 {
@@ -710,99 +724,96 @@ esp_err_t onboarding_handle_config(const char *data, size_t len, bool *mqtt_chan
         return ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "onboarding_handle_config: root: %s", cJSON_Print(root));
+    onboarding_work_t *w = calloc(1, sizeof(*w));
+    if (!w) {
+        ESP_LOGE(TAG, "Out of memory allocating onboarding working buffer");
+        cJSON_Delete(root);
+        return ESP_ERR_NO_MEM;
+    }
+
+    char *printed = cJSON_PrintUnformatted(root);
+    if (printed) {
+        ESP_LOGI(TAG, "onboarding_handle_config: root: %s", printed);
+        cJSON_free(printed);
+    }
     *mqtt_changed = false;
     bool push_mode_changed = false;
     bool upload_mode_changed = false;
     uint8_t new_upload_mode = 0;
 
     /* --- MQTT --- */
-    mqttAttr_t old_mqtt;
-    mqttAttr_t new_mqtt;
-    cfg_get_mqtt_attr(&old_mqtt);
-    memcpy(&new_mqtt, &old_mqtt, sizeof(new_mqtt));
-    apply_mqtt_config(root, &new_mqtt);
-    *mqtt_changed = mqtt_attr_differs(&old_mqtt, &new_mqtt);
+    cfg_get_mqtt_attr(&w->mqtt.old_v);
+    memcpy(&w->mqtt.cur, &w->mqtt.old_v, sizeof(w->mqtt.cur));
+    apply_mqtt_config(root, &w->mqtt.cur);
+    *mqtt_changed = mqtt_attr_differs(&w->mqtt.old_v, &w->mqtt.cur);
     if (*mqtt_changed) {
-        cfg_set_mqtt_attr(&new_mqtt);
+        cfg_set_mqtt_attr(&w->mqtt.cur);
     }
 
     /* --- Image --- */
-    imgAttr_t old_img;
-    imgAttr_t img;
-    cfg_get_image_attr(&old_img);
-    memcpy(&img, &old_img, sizeof(img));
-    apply_image_config(root, &img, &old_img);
-    if (img_attr_differs(&old_img, &img)) {
-        if (camera_set_image(&img) == ESP_OK) {
-            cfg_set_image_attr(&img);
+    cfg_get_image_attr(&w->img.old_v);
+    memcpy(&w->img.cur, &w->img.old_v, sizeof(w->img.cur));
+    apply_image_config(root, &w->img.cur, &w->img.old_v);
+    if (img_attr_differs(&w->img.old_v, &w->img.cur)) {
+        if (camera_set_image(&w->img.cur) == ESP_OK) {
+            cfg_set_image_attr(&w->img.cur);
         } else {
             ESP_LOGW(TAG, "Failed to apply image settings to camera");
         }
     }
 
     /* --- Light --- */
-    lightAttr_t old_light;
-    lightAttr_t light;
-    cfg_get_light_attr(&old_light);
-    memcpy(&light, &old_light, sizeof(light));
-    apply_light_config(root, &light);
-    if (light_attr_differs(&old_light, &light)) {
-        cfg_set_light_attr(&light);
+    cfg_get_light_attr(&w->light.old_v);
+    memcpy(&w->light.cur, &w->light.old_v, sizeof(w->light.cur));
+    apply_light_config(root, &w->light.cur);
+    if (light_attr_differs(&w->light.old_v, &w->light.cur)) {
+        cfg_set_light_attr(&w->light.cur);
     }
 
     /* --- Capture --- */
-    capAttr_t old_cap;
-    capAttr_t cap;
-    cfg_get_cap_attr(&old_cap);
-    memcpy(&cap, &old_cap, sizeof(cap));
-    apply_capture_config(root, &cap);
-    if (cap_attr_differs(&old_cap, &cap)) {
-        cfg_set_cap_attr(&cap);
+    cfg_get_cap_attr(&w->cap.old_v);
+    memcpy(&w->cap.cur, &w->cap.old_v, sizeof(w->cap.cur));
+    apply_capture_config(root, &w->cap.cur);
+    if (cap_attr_differs(&w->cap.old_v, &w->cap.cur)) {
+        cfg_set_cap_attr(&w->cap.cur);
     }
 
     /* --- Upload --- */
-    uploadAttr_t old_upload;
-    uploadAttr_t upload;
-    cfg_get_upload_attr(&old_upload);
-    memcpy(&upload, &old_upload, sizeof(upload));
-    apply_upload_config(root, &upload);
-    if (upload_attr_differs(&old_upload, &upload)) {
-        new_upload_mode = upload.uploadMode;
+    cfg_get_upload_attr(&w->upload.old_v);
+    memcpy(&w->upload.cur, &w->upload.old_v, sizeof(w->upload.cur));
+    apply_upload_config(root, &w->upload.cur);
+    if (upload_attr_differs(&w->upload.old_v, &w->upload.cur)) {
+        new_upload_mode = w->upload.cur.uploadMode;
         upload_mode_changed = true;
-        cfg_set_upload_attr(&upload);
+        cfg_set_upload_attr(&w->upload.cur);
     }
 
     /* --- Trigger / PIR --- */
     uint8_t old_trigger_mode = TRIGGER_MODE_DISABLED;
     uint8_t trigger_mode = TRIGGER_MODE_DISABLED;
-    pirAttr_t old_pir;
-    pirAttr_t pir;
     cfg_get_trigger_mode(&old_trigger_mode);
-    cfg_get_pir_attr(&old_pir);
+    cfg_get_pir_attr(&w->pir.old_v);
     trigger_mode = old_trigger_mode;
-    memcpy(&pir, &old_pir, sizeof(pir));
-    apply_trigger_config(root, &trigger_mode, &pir);
+    memcpy(&w->pir.cur, &w->pir.old_v, sizeof(w->pir.cur));
+    apply_trigger_config(root, &trigger_mode, &w->pir.cur);
     if (trigger_mode != old_trigger_mode) {
         cfg_set_trigger_mode(trigger_mode);
     }
-    if (pir_attr_differs(&old_pir, &pir)) {
-        cfg_set_pir_attr(&pir);
+    if (pir_attr_differs(&w->pir.old_v, &w->pir.cur)) {
+        cfg_set_pir_attr(&w->pir.cur);
     }
     if (trigger_mode == TRIGGER_MODE_PIR &&
-        (trigger_mode != old_trigger_mode || pir_attr_differs(&old_pir, &pir))) {
+        (trigger_mode != old_trigger_mode || pir_attr_differs(&w->pir.old_v, &w->pir.cur))) {
         pir_update_config();
     }
 
     /* --- Webhook --- */
-    webhookAttr_t old_webhook;
-    webhookAttr_t webhook;
-    cfg_get_webhook_attr(&old_webhook);
-    memcpy(&webhook, &old_webhook, sizeof(webhook));
-    (void)json_apply_string(root, "webhook_url", "url", webhook.url, sizeof(webhook.url));
-    (void)json_apply_string(root, "webhook_header", "header", webhook.header, sizeof(webhook.header));
-    if (webhook_attr_differs(&old_webhook, &webhook)) {
-        cfg_set_webhook_attr(&webhook);
+    cfg_get_webhook_attr(&w->webhook.old_v);
+    memcpy(&w->webhook.cur, &w->webhook.old_v, sizeof(w->webhook.cur));
+    (void)json_apply_string(root, "webhook_url", "url", w->webhook.cur.url, sizeof(w->webhook.cur.url));
+    (void)json_apply_string(root, "webhook_header", "header", w->webhook.cur.header, sizeof(w->webhook.cur.header));
+    if (webhook_attr_differs(&w->webhook.old_v, &w->webhook.cur)) {
+        cfg_set_webhook_attr(&w->webhook.cur);
     }
 
     /* --- Push mode --- */
@@ -828,44 +839,40 @@ esp_err_t onboarding_handle_config(const char *data, size_t len, bool *mqtt_chan
     }
 
     /* --- Device info --- */
-    deviceInfo_t old_device;
-    deviceInfo_t device;
-    cfg_get_device_info(&old_device);
-    memcpy(&device, &old_device, sizeof(device));
-    (void)json_apply_string(root, "device_name", "name", device.name, sizeof(device.name));
-    if (json_apply_string(root, "country_code", "countryCode", device.countryCode,
-                          sizeof(device.countryCode))) {
-        if (strcmp(device.countryCode, "AU") == 0) {
-            strncpy(device.countryCode, "AU-2020", sizeof(device.countryCode));
+    cfg_get_device_info(&w->device.old_v);
+    memcpy(&w->device.cur, &w->device.old_v, sizeof(w->device.cur));
+    (void)json_apply_string(root, "device_name", "name", w->device.cur.name, sizeof(w->device.cur.name));
+    if (json_apply_string(root, "country_code", "countryCode", w->device.cur.countryCode,
+                          sizeof(w->device.cur.countryCode))) {
+        if (strcmp(w->device.cur.countryCode, "AU") == 0) {
+            strncpy(w->device.cur.countryCode, "AU-2020", sizeof(w->device.cur.countryCode));
         }
-        if (mmregdb_lookup_domain(device.countryCode) == NULL) {
-            ESP_LOGW(TAG, "Invalid country_code '%s', keeping current value", device.countryCode);
-            strncpy(device.countryCode, old_device.countryCode, sizeof(device.countryCode));
-            device.countryCode[sizeof(device.countryCode) - 1] = '\0';
+        if (mmregdb_lookup_domain(w->device.cur.countryCode) == NULL) {
+            ESP_LOGW(TAG, "Invalid country_code '%s', keeping current value", w->device.cur.countryCode);
+            strncpy(w->device.cur.countryCode, w->device.old_v.countryCode, sizeof(w->device.cur.countryCode));
+            w->device.cur.countryCode[sizeof(w->device.cur.countryCode) - 1] = '\0';
         }
     }
-    if (strcmp(device.name, old_device.name) != 0 ||
-        strcmp(device.countryCode, old_device.countryCode) != 0) {
-        cfg_set_device_info(&device);
-        if (strcmp(device.countryCode, old_device.countryCode) != 0 &&
-            mmregdb_lookup_domain(device.countryCode) != NULL &&
+    if (strcmp(w->device.cur.name, w->device.old_v.name) != 0 ||
+        strcmp(w->device.cur.countryCode, w->device.old_v.countryCode) != 0) {
+        cfg_set_device_info(&w->device.cur);
+        if (strcmp(w->device.cur.countryCode, w->device.old_v.countryCode) != 0 &&
+            mmregdb_lookup_domain(w->device.cur.countryCode) != NULL &&
             netModule_is_mmwifi()) {
 #if CONFIG_CT_NET_HALOW
-            mm_wifi_set_country_code(device.countryCode);
+            mm_wifi_set_country_code(w->device.cur.countryCode);
 #endif
         }
     }
 
     /* --- WiFi credentials --- */
-    wifiAttr_t old_wifi;
-    wifiAttr_t wifi;
-    cfg_get_wifi_attr(&old_wifi);
-    memcpy(&wifi, &old_wifi, sizeof(wifi));
-    (void)json_apply_string(root, "wifi_ssid", "ssid", wifi.ssid, sizeof(wifi.ssid));
-    (void)json_apply_string(root, "wifi_password", NULL, wifi.password, sizeof(wifi.password));
-    if (strcmp(wifi.ssid, old_wifi.ssid) != 0 ||
-        strcmp(wifi.password, old_wifi.password) != 0) {
-        cfg_set_wifi_attr(&wifi);
+    cfg_get_wifi_attr(&w->wifi.old_v);
+    memcpy(&w->wifi.cur, &w->wifi.old_v, sizeof(w->wifi.cur));
+    (void)json_apply_string(root, "wifi_ssid", "ssid", w->wifi.cur.ssid, sizeof(w->wifi.cur.ssid));
+    (void)json_apply_string(root, "wifi_password", NULL, w->wifi.cur.password, sizeof(w->wifi.cur.password));
+    if (strcmp(w->wifi.cur.ssid, w->wifi.old_v.ssid) != 0 ||
+        strcmp(w->wifi.cur.password, w->wifi.old_v.password) != 0) {
+        cfg_set_wifi_attr(&w->wifi.cur);
     }
 
     /* --- NTP sync --- */
@@ -888,10 +895,16 @@ esp_err_t onboarding_handle_config(const char *data, size_t len, bool *mqtt_chan
         }
     }
     if (push_mode_changed) {
-        push_restart();
+        /* Defer off the esp-mqtt event task so mqtt_stop() never destroys the
+         * client from its own callback; push_restart() also picks up any new
+         * broker config, so suppress a duplicate mqtt_restart timer. */
+        *mqtt_changed = false;
+        push_restart_async();
     }
 
+    free(w);
     cJSON_Delete(root);
-    ESP_LOGI(TAG, "Config handled. MQTT changed: %s", *mqtt_changed ? "yes" : "no");
+    ESP_LOGI(TAG, "Config handled. MQTT changed: %s, push mode changed: %s",
+             *mqtt_changed ? "yes" : "no", push_mode_changed ? "yes" : "no");
     return ESP_OK;
 }

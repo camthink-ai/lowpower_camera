@@ -18,6 +18,7 @@
 #include "ct_prov_json.h"
 
 #define CT_PROV_SET_RESULT_OP "config.set.result"
+#define CT_PROV_DEFAULT_MQTT_TOPIC "NE101SensingCam/Snapshot"
 
 /* Field storage kinds. */
 #define ST_STR 0
@@ -146,8 +147,8 @@ static const field_spec_t k_mqtt_fields[] = {
      "", 0, NULL, NULL},
     {"tls", FLD_BOOL, ST_U8, 0, 0, 0, 0, 0, "mqtt:tlsEnable", NULL, 0, NULL,
      NULL},
-    {"topic", FLD_STR, ST_STR, 0, 0, 127, 0, 0, "mqtt:topic", "", 0, NULL,
-     chk_topic},
+    {"topic", FLD_STR, ST_STR, 0, 0, 127, 0, 0, "mqtt:topic",
+     CT_PROV_DEFAULT_MQTT_TOPIC, 0, NULL, chk_topic},
     {"qos", FLD_INT, ST_U8, 0, 0, 0, 0, 2, "mqtt:qos", NULL, 0, NULL, NULL},
     FIELDS_END,
 };
@@ -365,6 +366,9 @@ static int write_section(const ct_prov_store_t *store, const cJSON *sec,
                                          : f->def_str;
             if (v == NULL) {
                 return -1;
+            }
+            if (v[0] == '\0' && f->def_str != NULL && f->def_str[0] != '\0') {
+                v = f->def_str;
             }
             if (store->write_str(store->ctx, f->key, v) != 0) {
                 return -1;

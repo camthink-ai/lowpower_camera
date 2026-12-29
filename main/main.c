@@ -422,6 +422,10 @@ static void handle_config_mode(snapType_e snapType, QueueHandle_t xQueueMqtt)
         ESP_LOGW(TAG, "CT-Prov server unavailable: %s; softAP remains active",
                  esp_err_to_name(prov_err));
     }
+    /* Reset config-mode idle counters once both softAP and CT-Prov are live
+     * so startup overhead (e.g. HaLow init) never eats into the idle window. */
+    wifi_clear_timeout();
+    http_clear_timeout();
     camera_open(NULL, xQueueMqtt);
     if (snapType == SNAP_BUTTON) {
         camera_snapshot(snapType, 1);

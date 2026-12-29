@@ -184,7 +184,12 @@ void netModule_open(modeSel_e mode)
         }
         cat1_init(mode);
         cat1_open();
-        cat1_wait_open();
+        /* In MODE_CONFIG, keep cellular bring-up asynchronous (matching
+         * WIFI_MODE_APSTA) so a missing/bad APN cannot block CT-Prov BLE/HTTP
+         * provisioning for 90s while the 60s AP idle timer expires. */
+        if(mode != MODE_CONFIG){
+            cat1_wait_open();
+        }
     }else{
         if(mode == MODE_CONFIG){
             wifi_open(WIFI_MODE_APSTA);
