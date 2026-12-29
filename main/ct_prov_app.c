@@ -27,6 +27,9 @@
 #include "ct_prov_config.h"
 #include "ct_prov_envelope.h"
 #include "net_module.h"
+#if CONFIG_CT_NET_HALOW
+#include "morse.h"
+#endif
 
 #define TAG "-->CT_PROV_APP"
 
@@ -135,8 +138,78 @@ static const char *current_network_name(void)
     return v[0] != '\0' ? "wifi" : NULL;
 }
 
+#if CONFIG_CT_NET_HALOW
+static int cmp_mm_scan_rssi_desc(const void *a, const void *b)
+{
+    const scan_item_t *ia = (const scan_item_t *)a;
+    const scan_item_t *ib = (const scan_item_t *)b;
+    if (ib->rssi > ia->rssi) {
+        return 1;
+    }
+    if (ib->rssi < ia->rssi) {
+        return -1;
+    }
+    return 0;
+}
+
+static int scan_cache_refresh_halow(void)
+{
+    mm_scan_result_t *res = calloc(1, sizeof(*res));
+    if (res == NULL) {
+        ESP_LOGE(TAG, "halow scan buffer OOM");
+        return -1;
+    }
+    if (mm_wifi_scan(res) != ESP_OK) {
+        ESP_LOGW(TAG, "halow scan failed on the radio");
+        free(res);
+        return -1;
+    }
+
+    size_t count = res->items_count;
+    if (count > MAX_SCAN_ITEM_COUNT) {
+        count = MAX_SCAN_ITEM_COUNT;
+    }
+    if (count > 1) {
+        qsort(res->items, count, sizeof(res->items[0]), cmp_mm_scan_rssi_desc);
+    }
+
+    for (size_t i = 0; i < count && s_scan_count < SCAN_CACHE_MAX; i++) {
+        const scan_item_t *r = &res->items[i];
+        const size_t slen = strnlen(r->ssid, sizeof(r->ssid));
+        if (slen == 0) {
+            continue;
+        }
+        char ssid[sizeof(s_scan_cache[0].network_id)];
+        const size_t copy_len =
+            slen < sizeof(ssid) - 1 ? slen : sizeof(ssid) - 1;
+        memcpy(ssid, r->ssid, copy_len);
+        ssid[copy_len] = '\0';
+
+        bool dup = false;
+        for (size_t k = 0; k < s_scan_count; k++) {
+            if (strcmp(s_scan_cache[k].network_id, ssid) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        ct_prov_scan_item_t *item = &s_scan_cache[s_scan_count++];
+        memcpy(item->network_id, ssid, copy_len + 1);
+        item->signal = r->rssi;
+        item->channel = 0;
+        item->has_channel = false;
+    }
+
+    free(res);
+    return 0;
+}
+#endif
+
 /*
- * Refresh the scan cache: one blocking all-channel scan (~1.5-2 s). This
+ * Refresh the scan cache: one blocking all-channel scan (~1.5-2 s on Wi-Fi,
+ * or via the Morse HaLow radio when netModule_is_mmwifi() is active). This
  * runs inside the NimBLE host task; the BLE controller keeps the link at
  * the link layer while the host blocks, and the client simply waits for
  * the response. SW coexistence shares the airtime between the radios.
@@ -152,15 +225,26 @@ static int scan_cache_refresh(void)
     if (!wifi_scannable()) {
         return -1;
     }
-    const wifi_scan_config_t cfg = {.show_hidden = false};
     if (s_scan_cache == NULL) {
         s_scan_cache = malloc(SCAN_CACHE_MAX * sizeof(*s_scan_cache));
     }
+    if (s_scan_cache == NULL) {
+        ESP_LOGE(TAG, "scan cache OOM");
+        return -1;
+    }
+
+#if CONFIG_CT_NET_HALOW
+    if (netModule_is_mmwifi()) {
+        return scan_cache_refresh_halow();
+    }
+#endif
+
+    const wifi_scan_config_t cfg = {.show_hidden = false};
     if (s_scan_raw == NULL) {
         s_scan_raw = malloc(SCAN_CACHE_MAX * sizeof(*s_scan_raw));
     }
-    if (s_scan_cache == NULL || s_scan_raw == NULL) {
-        ESP_LOGE(TAG, "scan cache OOM");
+    if (s_scan_raw == NULL) {
+        ESP_LOGE(TAG, "scan raw buffer OOM");
         return -1;
     }
     if (esp_wifi_scan_start(&cfg, true) != ESP_OK) {
